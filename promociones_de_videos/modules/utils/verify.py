@@ -16,6 +16,20 @@ import os as os_mod
 import config
 
 
+def _is_black_frame(path, threshold=0.02):
+    """Return True if the image mean RGB is below threshold (near black)."""
+    try:
+        import numpy as np
+        img = bpy.data.images.load(path, check_existing=False)
+        px = np.array(img.pixels[:], dtype=np.float32).reshape(-1, 4)
+        mean_rgb = float(px[::200, :3].mean())
+        bpy.data.images.remove(img)
+        return mean_rgb < threshold
+    except Exception as exc:
+        print(f"WARNING: could not check frame brightness {path}: {exc}")
+        return False
+
+
 def verify_frames(output_dir, frame_count=None, start_frame=1):
     """Verify rendered frames using starryark's Report class.
     
@@ -48,14 +62,14 @@ def verify_frames(output_dir, frame_count=None, start_frame=1):
         report.check("all_frames_exist", len(missing_frames) == 0, 
                      f"Missing {len(missing_frames)} frames")
         
-        # Check non-black pixels (at least 10% non-black)
+        # Check non-black pixels (sample first 10 frames).
+        # A frame is all-black if its mean RGB is near zero.
         black_frames = []
-        for i in range(start_frame, min(end_frame + 1, start_frame + 10)):  # sample first 10
+        for i in range(start_frame, min(end_frame + 1, start_frame + 10)):
             frame_path = f"{output_dir}/frame_{i:04d}.png"
-            if os_mod.path.exists(frame_path):
-                # Use bpy to check (or PIL if available)
-                pass
-        
+            if os_mod.path.exists(frame_path) and _is_black_frame(frame_path):
+                black_frames.append(i)
+
         report.check("no_all_black_frames", len(black_frames) == 0,
                      f"{len(black_frames)} all-black frames found")
         

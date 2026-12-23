@@ -35,8 +35,8 @@ En `promociones_de_videos/config.py`:
 
 `.github/workflows/audio-promo.yml` (`workflow_dispatch`)
 
-1. Instala PyTorch CPU + `transformers==5.24.0`, `huggingface_hub`, `safetensors`,
-   `soundfile`, `numpy`, `zyphra-textnorm`.
+1. Instala PyTorch CPU + `transformers` desde `main` de GitHub, `huggingface_hub`, `safetensors`,
+   `soundfile`, `numpy`, `zyphra-textnorm` (y `pillow`).
 2. Cachea el modelo (~1.8 GB) en `~/.cache/huggingface`.
 3. Ejecuta `voice_tts.py` con la voz elegida (`Ximena` o `Rodrigo`).
 4. Sube el artefacto `voice-wav` (`voice.wav`).
