@@ -41,6 +41,13 @@ Modo `pack`:
 - `pack-smoke.yml`: 2 frames con `--character-source pack` y `--scene-source procedural|pack`.
 - `smoke-test-3d.yml` y `render-promo-3d.yml`: inputs `character_source`, `pack_character`, `scene_source`, `pack_scene`.
 
+## Validación (23 dic 2026)
+
+- `51366785727` pack-smoke (personaje CC0 + calle procedural): success, 6m31s.
+- `51368121082` pack-smoke (personaje CC0 + calle Kayquer): success, 4m29s. Frame: héroe al centro, calle con asfalto/aceras/farolas/bancos/edificios.
+- `51359307023` smoke 15 frames (procedural): success, 26m39s (~1.7 min/frame en llvmpipe).
+- Desde `d9484c0`/siguiente commit: `smoke-test-3d.yml` y `render-promo-3d.yml` usan `pack` por defecto para personaje y escena, con fallback a procedural si el pack falla.
+
 ## Cómo añadir otro pack
 
 1. Guardar el archivo en `assets/packs/<pack>/...` (con `LICENSE` y `CREDITS.md`).

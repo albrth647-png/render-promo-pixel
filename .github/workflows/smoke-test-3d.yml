@@ -19,7 +19,7 @@ on:
         description: "Scene source: procedural or pack"
         required: false
         type: choice
-        default: "procedural"
+        default: "pack"
         options:
           - procedural
           - pack
