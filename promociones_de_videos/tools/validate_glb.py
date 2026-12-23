@@ -18,8 +18,12 @@ REQUIRED_BONES = {
     "hip_R", "upper_leg_R", "lower_leg_R", "foot_R",
 }
 REQUIRED_ANIMATIONS = {
-    "idle", "walk", "walk_bouncy", "walk_march", "run", "wave",
-    "point", "present", "cheer", "dance", "nod", "jump",
+    "idle", "idle_happy", "idle_bored",
+    "walk", "walk_bouncy", "walk_march", "walk_sad",
+    "run", "sprint", "jump",
+    "wave", "wave_big", "point", "point_down", "present", "cheer", "clap",
+    "dance", "dance_party", "bow", "shrug", "nod", "listen",
+    "talk", "talk_explain",
 }
 
 

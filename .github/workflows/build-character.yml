@@ -28,8 +28,7 @@ jobs:
             --python promociones_de_videos/tools/build_mio_pack.py -- \
             --source promociones_de_videos/mio/hy3d-model.glb \
             --out-glb promociones_de_videos/assets/packs/mio/mio_character.glb \
-            --preview-dir /tmp/mio_preview \
-            --decimate-ratio 0.75
+            --preview-dir /tmp/mio_preview
           test -s promociones_de_videos/assets/packs/mio/mio_character.glb
 
       - name: Validate GLB (animations, rig, morph targets)

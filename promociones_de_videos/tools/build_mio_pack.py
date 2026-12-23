@@ -24,9 +24,12 @@ Output character:
   - Toon eyes (white + pupil + highlight), eyebrows, mouth with real shape keys
     (`smile`, `frown`, `open`) and eye `blink` shape keys.
   - Accessories: hair cap + bangs, hoodie collar, orange drawstrings.
-  - Looping actions: idle, walk, walk_bouncy, walk_march, run, wave, point,
-    present, cheer, dance, nod, jump.
+  - 25 looping actions: idle, idle_happy, idle_bored, walk, walk_bouncy,
+    walk_march, walk_sad, run, sprint, jump, wave, wave_big, point, point_down,
+    present, cheer, clap, dance, dance_party, bow, shrug, nod, listen, talk,
+    talk_explain.
   - Exported as GLB with skins + all actions + morph targets (shape keys).
+  - Optional high-quality Cycles CPU preview render (OIDN denoise).
 """
 
 import argparse
@@ -266,6 +269,21 @@ def analyze_landmarks(body):
 # 2. Materials on base mesh (palette regions)
 # ----------------------------------------------------------------------------
 
+def bisect_body(body, plane_co, plane_no):
+    """Cut clean edge loops so material regions have crisp borders."""
+    bm = bmesh.new()
+    bm.from_mesh(body.data)
+    geom = bm.verts[:] + bm.edges[:] + bm.faces[:]
+    bmesh.ops.bisect_plane(
+        bm, geom=geom, dist=1e-5,
+        plane_co=plane_co, plane_no=plane_no,
+        clear_inner=False, clear_outer=False,
+    )
+    bm.to_mesh(body.data)
+    bm.free()
+    body.data.update()
+
+
 def assign_body_materials(body):
     mats = {
         "skin": make_material("Mio_Skin", COLORS["skin"], 0.65),
@@ -277,6 +295,13 @@ def assign_body_materials(body):
     body.data.materials.clear()
     for key in order:
         body.data.materials.append(mats[key])
+
+    # Clean loops at palette boundaries (hoodie hem, cuffs, shoes, neckline,
+    # sleeve/hand split) so region colors don't zig-zag across triangles.
+    for z_cut in (0.130, 0.440, 0.540, 1.150):
+        bisect_body(body, (0.0, 0.0, z_cut), (0.0, 0.0, 1.0))
+    for x_cut in (-0.270, 0.270):
+        bisect_body(body, (x_cut, 0.0, 0.0), (1.0, 0.0, 0.0))
 
     for poly in body.data.polygons:
         c = poly.center
@@ -455,13 +480,16 @@ def assign_body_weights(body, arm):
             else:
                 base = dict(torso)
 
-        # --- Arms: smooth x blend, wider in the fused shoulder zone ---
-        tz = smoothstep(0.60, 0.80, z)
-        x0 = 0.235 + (0.160 - 0.235) * tz
-        x1 = 0.300 + (0.350 - 0.300) * tz
-        arm_x = smoothstep(x0, x1, ax)
-        top = 1.0 - smoothstep(1.00, 1.12, z)
-        arm_f = arm_x * top if z > 0.36 else 0.0
+        # --- Arms: full limb weights below the armpit; smooth seam above ---
+        # Slice analysis of the source mesh: below z≈0.76 the sleeves are
+        # separate from the torso (torso ends ~|x|=0.215, arm starts ~0.24).
+        # Above that the sleeve fuses to the torso until the shoulder at
+        # z≈1.05, so we blend across x there.
+        t_blend = smoothstep(0.76, 0.86, z)
+        arm_x_low = smoothstep(0.215, 0.245, ax)
+        arm_x_seam = smoothstep(0.200, 0.280, ax)
+        arm_x = arm_x_low * (1.0 - t_blend) + arm_x_seam * t_blend
+        arm_f = arm_x if z > 0.36 else 0.0
 
         if arm_f > 1e-4:
             w_lower_chain = 1.0 - smoothstep(0.70, 0.88, z)
@@ -770,12 +798,12 @@ def create_face_and_accessories(body, arm, head):
         add_armature_modifier(blush, arm, "head")
         created.append(blush)
 
-    # ---- Hair cap + conforming bangs ----
+    # ---- Hair cap + fringe (base layer, bangs, crown patch) ----
     hair_parts = []
-    cap_center_z = head["cz"] + 0.005
+    cap_center_z = head["cz"] + 0.004
     cap = create_uv_sphere_local(
         "hair_cap_tmp",
-        (head["rx"] + 0.020, head["ry"] + 0.020, head["rz"] + 0.018),
+        (head["rx"] + 0.016, head["ry"] + 0.016, head["rz"] + 0.016),
         mats["hair"], segments=40, rings=22,
     )
     cap.location = (cx, cy, cap_center_z)
@@ -786,26 +814,30 @@ def create_face_and_accessories(body, arm, head):
         lx = p.x - cx
         ly = p.y - cy
         lz = p.z - cap_center_z
-        # Crown above the fringe line.
-        if lz > 0.225:
-            return True
-        # Back of the head and the sides behind the ears.
-        if ly < 0.030 and lz > -0.245:
+        # Back + sides behind the ears (front stays open for the fringe).
+        if ly < 0.030 and lz > -0.225:
             return True
         return False
 
     keep_faces_where(cap, keep_hair)
-    solidify(cap, 0.014)
+    solidify(cap, 0.012)
     hair_parts.append(cap)
 
-    # Bangs: conforming puffed locks layered like chunky anime fringe.
+    # Crown base patch: fills the gaps between bang locks near the top.
+    crown = create_face_patch(
+        "hair_crown_tmp", cx, 1.640, 0.160, 0.062, mats["hair"],
+        surface_y, offset=0.004, segments=36, rings=5, bulge=0.004, taper=0.0,
+    )
+    hair_parts.append(crown)
+
+    # Bangs: conforming puffed locks layered over the crown base.
     bang_specs = [
         # dx, bz, rx, rz, offset, bulge, taper
-        (0.000, 1.626, 0.070, 0.056, 0.0100, 0.014, 0.18),
-        (-0.118, 1.628, 0.064, 0.060, 0.0080, 0.013, 0.18),
-        (0.118, 1.628, 0.064, 0.060, 0.0080, 0.013, 0.18),
-        (-0.222, 1.594, 0.048, 0.064, 0.0060, 0.011, 0.22),
-        (0.222, 1.594, 0.048, 0.064, 0.0060, 0.011, 0.22),
+        (0.000, 1.626, 0.070, 0.056, 0.0110, 0.014, 0.18),
+        (-0.118, 1.628, 0.064, 0.060, 0.0090, 0.013, 0.18),
+        (0.118, 1.628, 0.064, 0.060, 0.0090, 0.013, 0.18),
+        (-0.222, 1.594, 0.048, 0.064, 0.0070, 0.011, 0.22),
+        (0.222, 1.594, 0.048, 0.064, 0.0070, 0.011, 0.22),
     ]
     for i, (dx, bz, rx, rz, off, bulge, taper) in enumerate(bang_specs):
         bang = create_face_patch(
@@ -1037,13 +1069,13 @@ def build_actions(arm):
     def wave_pose(t):
         w = 2.0 * math.pi * t
         arm.location.z = 0.010 * math.sin(w * 2.0)
-        # Right arm: raise sideways/up around global Y, bend elbow, wave forearm.
+        # Right arm: raise sideways/up around global Y, bend elbow, wave hand.
         set_rot("upper_arm_R", [
-            ((0, 1, 0), -1.95 + 0.08 * math.sin(w * 2.0)),
+            ((0, 1, 0), -1.72 + 0.08 * math.sin(w * 2.0)),
             ((1, 0, 0), 0.18),
         ])
         set_rot("lower_arm_R", [
-            ((0, 1, 0), -1.15 + 0.35 * math.sin(w * 2.0)),
+            ((0, 1, 0), -1.10 + 0.32 * math.sin(w * 2.0)),
             ((1, 0, 0), 0.15),
         ])
         set_rot("hand_R", [((0, 1, 0), 0.35 * math.sin(w * 2.0 + 0.4))])
@@ -1205,6 +1237,256 @@ def build_actions(arm):
 
     actions["jump"] = create_loop_action(arm, "jump", 36, jump_pose, frame_step=2)
 
+    # ---- idle_happy: bouncy upbeat idle, 2 s loop ----
+    def idle_happy_pose(t):
+        w = 2.0 * math.pi * t
+        arm.location.z = 0.012 * abs(math.sin(w))
+        set_rot("spine", [((0, 0, 1), 0.06 * math.sin(w)), ((1, 0, 0), -0.02)])
+        set_rot("chest", [((0, 0, 1), -0.05 * math.sin(w)), ((1, 0, 0), -0.02)])
+        set_rot("head", [((0, 1, 0), 0.09 * math.sin(w + 0.5)), ((0, 0, 1), -0.05 * math.sin(w))])
+        set_rot("upper_arm_L", [((1, 0, 0), 0.06 * math.sin(w)), ((0, 1, 0), 0.10)])
+        set_rot("upper_arm_R", [((1, 0, 0), -0.06 * math.sin(w)), ((0, 1, 0), -0.10)])
+        set_rot("lower_arm_L", [((1, 0, 0), 0.30 + 0.10 * math.sin(w))])
+        set_rot("lower_arm_R", [((1, 0, 0), 0.30 - 0.10 * math.sin(w))])
+        for side in ("L", "R"):
+            set_rot(f"upper_leg_{side}", [((1, 0, 0), 0.05 * abs(math.sin(w)))])
+            set_rot(f"lower_leg_{side}", [((1, 0, 0), -0.10 * abs(math.sin(w)))])
+
+    actions["idle_happy"] = create_loop_action(arm, "idle_happy", 60, idle_happy_pose, frame_step=4)
+
+    # ---- idle_bored: slouched idle with an occasional toe tap, 3 s loop ----
+    def idle_bored_pose(t):
+        w = 2.0 * math.pi * t
+        breath = math.sin(w)
+        tap = max(0.0, math.sin(w * 3.0)) ** 8
+        arm.location.z = 0.004 * breath
+        set_rot("spine", [((1, 0, 0), -0.07 + 0.015 * breath), ((0, 1, 0), 0.03 * math.sin(w * 0.5))])
+        set_rot("chest", [((1, 0, 0), -0.06)])
+        set_rot("neck", [((1, 0, 0), -0.05)])
+        set_rot("head", [((1, 0, 0), -0.12 + 0.03 * math.sin(w * 2.0)),
+                         ((0, 1, 0), 0.07 * math.sin(w))])
+        set_rot("upper_arm_L", [((1, 0, 0), 0.10), ((0, 1, 0), 0.05)])
+        set_rot("upper_arm_R", [((1, 0, 0), 0.10), ((0, 1, 0), -0.05)])
+        set_rot("lower_arm_L", [((1, 0, 0), 0.18)])
+        set_rot("lower_arm_R", [((1, 0, 0), 0.18)])
+        set_rot("upper_leg_R", [((1, 0, 0), 0.10 * tap)])
+        set_rot("lower_leg_R", [((1, 0, 0), -0.20 * tap)])
+        set_rot("foot_R", [((1, 0, 0), 0.32 * tap)])
+
+    actions["idle_bored"] = create_loop_action(arm, "idle_bored", 90, idle_bored_pose, frame_step=3)
+
+    # ---- talk: conversational one-hand gestures for voice-over, 1.6 s loop ----
+    def talk_pose(t):
+        w = 2.0 * math.pi * t
+        arm.location.z = 0.005 * math.sin(w * 2.0)
+        set_rot("spine", [((0, 0, 1), 0.05 * math.sin(w))])
+        set_rot("chest", [((0, 0, 1), -0.04 * math.sin(w))])
+        set_rot("neck", [((1, 0, 0), -0.03 + 0.03 * math.sin(w * 2.0))])
+        set_rot("head", [((1, 0, 0), -0.06 + 0.06 * math.sin(w * 2.0 + 0.4)),
+                         ((0, 1, 0), 0.06 * math.sin(w)),
+                         ((0, 0, 1), 0.07 * math.sin(w))])
+        set_rot("upper_arm_R", [((1, 0, 0), 0.62 + 0.14 * math.sin(w * 2.0)),
+                                ((0, 1, 0), -0.18 + 0.08 * math.sin(w))])
+        set_rot("lower_arm_R", [((1, 0, 0), 0.95 + 0.22 * math.sin(w * 2.0 + 0.6)),
+                                ((0, 0, 1), -0.18)])
+        set_rot("hand_R", [((0, 1, 0), 0.20 * math.sin(w * 2.0 + 0.2))])
+        set_rot("upper_arm_L", [((1, 0, 0), 0.10), ((0, 1, 0), 0.10)])
+        set_rot("lower_arm_L", [((1, 0, 0), 0.35)])
+
+    actions["talk"] = create_loop_action(arm, "talk", 48, talk_pose, frame_step=2)
+
+    # ---- talk_explain: two-hand open explanation gestures, 2.4 s loop ----
+    def talk_explain_pose(t):
+        w = 2.0 * math.pi * t
+        arm.location.z = 0.006 * math.sin(w * 2.0)
+        set_rot("spine", [((0, 0, 1), 0.05 * math.sin(w)), ((1, 0, 0), -0.02)])
+        set_rot("chest", [((0, 0, 1), -0.04 * math.sin(w))])
+        set_rot("head", [((1, 0, 0), -0.04 + 0.05 * math.sin(w * 3.0)),
+                         ((0, 1, 0), 0.05 * math.sin(w * 2.0)),
+                         ((0, 0, 1), 0.06 * math.sin(w))])
+        set_rot("upper_arm_L", [((1, 0, 0), 0.55 + 0.10 * math.sin(w * 2.0)),
+                                ((0, 1, 0), 0.22 + 0.08 * math.sin(w))])
+        set_rot("upper_arm_R", [((1, 0, 0), 0.55 - 0.10 * math.sin(w * 2.0)),
+                                ((0, 1, 0), -0.22 - 0.08 * math.sin(w))])
+        set_rot("lower_arm_L", [((1, 0, 0), 0.95 + 0.22 * math.sin(w * 2.0 + 0.4)),
+                                ((0, 1, 0), 0.10)])
+        set_rot("lower_arm_R", [((1, 0, 0), 0.95 - 0.22 * math.sin(w * 2.0 + 0.4)),
+                                ((0, 1, 0), -0.10)])
+        set_rot("hand_L", [((0, 1, 0), 0.18 * math.sin(w * 2.0))])
+        set_rot("hand_R", [((0, 1, 0), -0.18 * math.sin(w * 2.0))])
+
+    actions["talk_explain"] = create_loop_action(arm, "talk_explain", 72, talk_explain_pose, frame_step=3)
+
+    # ---- listen: attentive lean with head tilt + soft nods, 2 s loop ----
+    def listen_pose(t):
+        w = 2.0 * math.pi * t
+        nod = max(0.0, math.sin(w * 2.0)) ** 3
+        arm.location.z = 0.004 * math.sin(w)
+        set_rot("spine", [((1, 0, 0), -0.05), ((0, 0, 1), 0.025 * math.sin(w))])
+        set_rot("chest", [((1, 0, 0), -0.03)])
+        set_rot("neck", [((1, 0, 0), -0.03 - 0.04 * nod)])
+        set_rot("head", [((0, 1, 0), 0.10 + 0.04 * math.sin(w)),
+                         ((0, 0, 1), 0.07 * math.sin(w)),
+                         ((1, 0, 0), -0.02 - 0.10 * nod)])
+        set_rot("upper_arm_L", [((1, 0, 0), -0.08), ((0, 1, 0), 0.06)])
+        set_rot("upper_arm_R", [((1, 0, 0), -0.08), ((0, 1, 0), -0.06)])
+        set_rot("lower_arm_L", [((1, 0, 0), 0.22)])
+        set_rot("lower_arm_R", [((1, 0, 0), 0.22)])
+
+    actions["listen"] = create_loop_action(arm, "listen", 60, listen_pose, frame_step=3)
+
+    # ---- wave_big: energetic wave with bounce and torso sway, 1.6 s loop ----
+    def wave_big_pose(t):
+        w = 2.0 * math.pi * t
+        arm.location.z = 0.018 * abs(math.sin(w * 2.0))
+        set_rot("upper_arm_R", [((0, 1, 0), -1.80 + 0.18 * math.sin(w * 2.0)),
+                                ((1, 0, 0), 0.15)])
+        set_rot("lower_arm_R", [((0, 1, 0), -0.95 + 0.42 * math.sin(w * 2.0 + 0.3)),
+                                ((1, 0, 0), 0.10)])
+        set_rot("hand_R", [((0, 1, 0), 0.35 * math.sin(w * 2.0 + 0.8))])
+        set_rot("upper_arm_L", [((0, 1, 0), 0.28), ((1, 0, 0), 0.10)])
+        set_rot("lower_arm_L", [((1, 0, 0), 0.45)])
+        set_rot("spine", [((0, 0, 1), 0.08 * math.sin(w)), ((1, 0, 0), 0.02)])
+        set_rot("head", [((0, 0, 1), -0.08 + 0.06 * math.sin(w)),
+                         ((0, 1, 0), 0.07)])
+        for side in ("L", "R"):
+            set_rot(f"upper_leg_{side}", [((1, 0, 0), 0.06 * abs(math.sin(w * 2.0)))])
+            set_rot(f"lower_leg_{side}", [((1, 0, 0), -0.12 * abs(math.sin(w * 2.0)))])
+
+    actions["wave_big"] = create_loop_action(arm, "wave_big", 48, wave_big_pose, frame_step=2)
+
+    # ---- bow: polite forward bow with arms hanging, 1.6 s loop ----
+    def bow_pose(t):
+        w = 2.0 * math.pi * t
+        dip = 0.5 - 0.5 * math.cos(w)
+        arm.location.z = -0.02 * dip
+        set_rot("spine", [((1, 0, 0), -0.52 * dip)])
+        set_rot("chest", [((1, 0, 0), -0.22 * dip)])
+        set_rot("neck", [((1, 0, 0), -0.08 * dip)])
+        set_rot("head", [((1, 0, 0), 0.16 * dip)])
+        set_rot("upper_arm_L", [((1, 0, 0), 0.56 * dip), ((0, 1, 0), 0.06)])
+        set_rot("upper_arm_R", [((1, 0, 0), 0.56 * dip), ((0, 1, 0), -0.06)])
+        set_rot("lower_arm_L", [((1, 0, 0), 0.10)])
+        set_rot("lower_arm_R", [((1, 0, 0), 0.10)])
+
+    actions["bow"] = create_loop_action(arm, "bow", 48, bow_pose, frame_step=2)
+
+    # ---- shrug: shoulders up, palms open, head tilt, 1.2 s loop ----
+    def shrug_pose(t):
+        w = 2.0 * math.pi * t
+        dip = 0.5 - 0.5 * math.cos(w)
+        arm.location.z = 0.010 * dip
+        set_rot("shoulder_L", [((0, 1, 0), 0.20 * dip)])
+        set_rot("shoulder_R", [((0, 1, 0), -0.20 * dip)])
+        set_rot("upper_arm_L", [((1, 0, 0), 0.22 * dip), ((0, 1, 0), 0.18 * dip)])
+        set_rot("upper_arm_R", [((1, 0, 0), 0.22 * dip), ((0, 1, 0), -0.18 * dip)])
+        set_rot("lower_arm_L", [((1, 0, 0), 0.72 * dip), ((0, 1, 0), 0.15 * dip)])
+        set_rot("lower_arm_R", [((1, 0, 0), 0.72 * dip), ((0, 1, 0), -0.15 * dip)])
+        set_rot("head", [((0, 1, 0), 0.10 * dip), ((1, 0, 0), 0.03 * dip)])
+        set_rot("chest", [((1, 0, 0), 0.03 * dip)])
+
+    actions["shrug"] = create_loop_action(arm, "shrug", 36, shrug_pose, frame_step=2)
+
+    # ---- clap: hands come together in front of chest twice, 1 s loop ----
+    def clap_pose(t):
+        w = 2.0 * math.pi * t
+        q = 0.5 - 0.5 * math.cos(2.0 * w)   # 0 -> 1 -> 0 -> 1 -> 0
+        arm.location.z = 0.008 * q
+        set_rot("spine", [((1, 0, 0), -0.03)])
+        set_rot("chest", [((1, 0, 0), -0.02)])
+        set_rot("head", [((1, 0, 0), -0.05 + 0.03 * q), ((0, 1, 0), 0.04 * math.sin(w))])
+        set_rot("upper_arm_L", [((1, 0, 0), 0.62 + 0.06 * q), ((0, 1, 0), -0.14)])
+        set_rot("upper_arm_R", [((1, 0, 0), 0.62 + 0.06 * q), ((0, 1, 0), 0.14)])
+        set_rot("lower_arm_L", [((1, 0, 0), 0.72), ((0, 0, 1), 0.30 + 0.38 * q)])
+        set_rot("lower_arm_R", [((1, 0, 0), 0.72), ((0, 0, 1), -0.30 - 0.38 * q)])
+        set_rot("hand_L", [((1, 0, 0), -0.15 * q)])
+        set_rot("hand_R", [((1, 0, 0), -0.15 * q)])
+
+    actions["clap"] = create_loop_action(arm, "clap", 30, clap_pose, frame_step=1)
+
+    # ---- walk_sad: slow slumped walk, 1.2 s loop ----
+    def walk_sad_pose(t):
+        w = 2.0 * math.pi * t
+        arm.location.z = 0.006 * abs(math.sin(w))
+        for side, phase in (("L", 0.0), ("R", math.pi)):
+            s = math.sin(w + phase)
+            set_rot(f"upper_leg_{side}", [((1, 0, 0), s * 0.38)])
+            knee = max(0.0, -math.sin(w + phase + 0.55)) * 0.55
+            set_rot(f"lower_leg_{side}", [((1, 0, 0), -knee)])
+            set_rot(f"foot_{side}", [((1, 0, 0), -s * 0.12)])
+        set_rot("spine", [((1, 0, 0), -0.18), ((0, 0, 1), math.sin(w) * 0.03)])
+        set_rot("chest", [((1, 0, 0), -0.10)])
+        set_rot("head", [((1, 0, 0), -0.16), ((0, 1, 0), math.sin(w) * 0.03)])
+        set_rot("upper_arm_L", [((1, 0, 0), -math.sin(w) * 0.18 + 0.06), ((0, 1, 0), 0.04)])
+        set_rot("upper_arm_R", [((1, 0, 0), math.sin(w) * 0.18 + 0.06), ((0, 1, 0), -0.04)])
+        set_rot("lower_arm_L", [((1, 0, 0), 0.20)])
+        set_rot("lower_arm_R", [((1, 0, 0), 0.20)])
+
+    actions["walk_sad"] = create_loop_action(arm, "walk_sad", 36, walk_sad_pose, frame_step=2)
+
+    # ---- sprint: fast forward-leaning run, 0.67 s loop ----
+    def sprint_pose(t):
+        w = 2.0 * math.pi * t
+        arm.location.z = 0.045 * abs(math.sin(w))
+        for side, phase in (("L", 0.0), ("R", math.pi)):
+            s = math.sin(w + phase)
+            set_rot(f"upper_leg_{side}", [((1, 0, 0), s * 1.05)])
+            knee = max(0.0, -math.sin(w + phase + 0.35)) * 1.35
+            set_rot(f"lower_leg_{side}", [((1, 0, 0), -knee)])
+            set_rot(f"foot_{side}", [((1, 0, 0), -s * 0.35)])
+        set_rot("upper_arm_L", [((1, 0, 0), -math.sin(w) * 0.95), ((0, 1, 0), 0.12)])
+        set_rot("upper_arm_R", [((1, 0, 0), math.sin(w) * 0.95), ((0, 1, 0), -0.12)])
+        set_rot("lower_arm_L", [((1, 0, 0), 1.35 + 0.25 * max(0.0, -math.sin(w)))])
+        set_rot("lower_arm_R", [((1, 0, 0), 1.35 + 0.25 * max(0.0, math.sin(w)))])
+        set_rot("spine", [((1, 0, 0), -0.26), ((0, 0, 1), math.sin(w) * 0.10)])
+        set_rot("chest", [((1, 0, 0), -0.10), ((0, 0, 1), -math.sin(w) * 0.10)])
+        set_rot("head", [((1, 0, 0), 0.16), ((0, 1, 0), math.sin(w) * 0.04)])
+
+    actions["sprint"] = create_loop_action(arm, "sprint", 20, sprint_pose, frame_step=1)
+
+    # ---- point_down: point at a product below/right, 1.6 s loop ----
+    def point_down_pose(t):
+        w = 2.0 * math.pi * t
+        arm.location.z = 0.006 * math.sin(w)
+        set_rot("upper_arm_R", [((1, 0, 0), 0.52 + 0.05 * math.sin(w)),
+                                ((0, 1, 0), -0.34)])
+        set_rot("lower_arm_R", [((1, 0, 0), 0.08)])
+        set_rot("hand_R", [((1, 0, 0), -0.25)])
+        set_rot("upper_arm_L", [((1, 0, 0), 0.12), ((0, 1, 0), 0.15)])
+        set_rot("lower_arm_L", [((1, 0, 0), 0.50)])
+        set_rot("spine", [((0, 0, 1), -0.06), ((1, 0, 0), -0.06)])
+        set_rot("chest", [((0, 0, 1), -0.06), ((1, 0, 0), -0.04)])
+        set_rot("neck", [((1, 0, 0), -0.08)])
+        set_rot("head", [((0, 0, 1), -0.20 + 0.04 * math.sin(w)),
+                         ((1, 0, 0), -0.16)])
+
+    actions["point_down"] = create_loop_action(arm, "point_down", 48, point_down_pose, frame_step=3)
+
+    # ---- dance_party: both arms waving overhead + hip sway, 2 s loop ----
+    def dance_party_pose(t):
+        w = 2.0 * math.pi * t
+        arm.location.z = 0.035 * abs(math.sin(w * 2.0))
+        set_rot("spine", [((0, 0, 1), 0.22 * math.sin(w)),
+                          ((0, 1, 0), 0.10 * math.sin(w * 2.0))])
+        set_rot("chest", [((0, 0, 1), -0.16 * math.sin(w)),
+                          ((0, 1, 0), -0.05 * math.sin(w * 2.0))])
+        set_rot("head", [((0, 0, 1), -0.12 * math.sin(w)),
+                         ((0, 1, 0), 0.10 * math.sin(w + 0.5)),
+                         ((1, 0, 0), -0.04)])
+        sway = 0.20 * math.sin(w * 2.0)
+        set_rot("upper_arm_L", [((0, 1, 0), 2.05 + sway), ((1, 0, 0), 0.15)])
+        set_rot("upper_arm_R", [((0, 1, 0), -2.05 + sway), ((1, 0, 0), 0.15)])
+        set_rot("lower_arm_L", [((0, 1, 0), 0.28 + 0.22 * math.sin(w * 2.0 + 0.5)),
+                                ((1, 0, 0), 0.15)])
+        set_rot("lower_arm_R", [((0, 1, 0), -0.28 + 0.22 * math.sin(w * 2.0 + 0.5)),
+                                ((1, 0, 0), 0.15)])
+        for side, phase in (("L", 0.0), ("R", math.pi)):
+            s = math.sin(w + phase)
+            set_rot(f"upper_leg_{side}", [((1, 0, 0), 0.18 * s), ((0, 1, 0), 0.06 * math.sin(w))])
+            set_rot(f"lower_leg_{side}", [((1, 0, 0), -0.35 * max(0.0, s))])
+
+    actions["dance_party"] = create_loop_action(arm, "dance_party", 60, dance_party_pose, frame_step=2)
+
     # Leave idle as active action at rest frame 1.
     reset_pose(arm)
     arm.animation_data.action = actions["idle"]
@@ -1324,12 +1606,28 @@ def render_preview(preview_dir, arm):
     scene = bpy.context.scene
     scene.render.engine = "CYCLES"
     scene.cycles.device = "CPU"
-    scene.cycles.samples = 16
-    scene.cycles.use_denoising = False
-    scene.render.resolution_x = 512
-    scene.render.resolution_y = 640
+    scene.cycles.samples = 40
+    scene.cycles.use_adaptive_sampling = True
+    scene.cycles.adaptive_threshold = 0.03
+    scene.cycles.adaptive_min_samples = 16
+    scene.cycles.max_bounces = 4
+    scene.cycles.diffuse_bounces = 2
+    scene.cycles.glossy_bounces = 2
+    scene.cycles.transmission_bounces = 0
+    scene.cycles.transparent_max_bounces = 2
+    scene.cycles.use_denoising = True
+    try:
+        scene.cycles.denoiser = "OPENIMAGEDENOISE"
+        scene.cycles.denoising_input_passes = "RGB_ALBEDO_NORMAL"
+        scene.cycles.denoising_prefilter = "FAST"
+    except Exception as exc:
+        print("Denoiser setup warning:", exc)
+    scene.render.use_persistent_data = True
+    scene.render.resolution_x = 960
+    scene.render.resolution_y = 1200
     scene.render.resolution_percentage = 100
     scene.render.image_settings.file_format = "PNG"
+    scene.render.image_settings.color_mode = "RGB"
     scene.render.film_transparent = False
     # Linear colors were authored from sRGB hex; Standard shows them truthfully.
     scene.view_settings.view_transform = "Standard"
@@ -1386,21 +1684,24 @@ def render_preview(preview_dir, arm):
 
     render_to("preview.png", "smile", "idle", 1)
 
-    # Face close-up: default smile, wink, angry (brows + mouth keys)
-    cam.location = (0.28, 1.65, 1.46)
+    # Face close-ups: smile, wink, angry, surprised (brows/mouth/eye keys)
+    cam.location = (0.30, 1.78, 1.48)
     cam.data.lens = 70
-    look_at(cam, (0.0, 0.0, 1.43))
+    look_at(cam, (0.0, 0.0, 1.44))
     render_to("preview_face.png", "happy", "idle", 1)
     render_to("preview_wink.png", "wink", "idle", 1)
     render_to("preview_angry.png", "angry", "idle", 1)
+    render_to("preview_surprised.png", "surprised", "idle", 1)
 
-    # Walk, wave and present poses (rig / weight checks)
-    cam.location = (1.5, 3.0, 1.15)
+    # Walk, wave, present, talk and jump poses (rig / weight checks)
+    cam.location = (1.45, 3.05, 1.15)
     cam.data.lens = 55
-    look_at(cam, (0.0, 0.0, 0.92))
+    look_at(cam, (0.0, 0.0, 0.90))
     render_to("preview_walk.png", "happy", "walk", 8)
     render_to("preview_wave.png", "smile", "wave", 12)
     render_to("preview_present.png", "smile", "present", 16)
+    render_to("preview_talk.png", "happy", "talk", 12)
+    render_to("preview_jump.png", "happy", "jump", 18)
 
     # Restore
     apply_expression("smile")

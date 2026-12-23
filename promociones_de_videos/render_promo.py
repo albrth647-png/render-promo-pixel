@@ -30,7 +30,7 @@ parser.add_argument("--cinematic-path", type=str, default="/tmp/assets/cinematic
 parser.add_argument("--theflatstory-path", type=str, default="/tmp/assets/theflatstory/skills/theflatstory-3d-shorts/scripts")
 parser.add_argument("--character-source", type=str, default="procedural", choices=["procedural", "pack"], help="Build the character in code or load a committed CC0 pack")
 parser.add_argument("--pack-character", type=str, default="vuena_hero", help="Pack id from assets/packs/manifest.json")
-parser.add_argument("--character-clip", type=str, default=None, help="Override the character pack clip/action (idle, walk, run, wave, point, cheer, dance)")
+parser.add_argument("--character-clip", type=str, default=None, help="Override the character pack clip/action (25 Mio clips: idle, idle_happy, idle_bored, walk, walk_bouncy, walk_march, walk_sad, run, sprint, jump, wave, wave_big, point, point_down, present, cheer, clap, dance, dance_party, bow, shrug, nod, listen, talk, talk_explain)")
 parser.add_argument("--expression", type=str, default="smile", help="Facial expression for expressive packs (smile, happy, wink, surprised, angry, sad, blink, neutral)")
 parser.add_argument("--scene-source", type=str, default="procedural", choices=["procedural", "pack"], help="Build the scene in code or load a committed CC0 scene pack")
 parser.add_argument("--pack-scene", type=str, default="kayquer_street", help="Scene pack id from assets/packs/manifest.json")
