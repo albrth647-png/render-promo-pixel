@@ -46,14 +46,18 @@ def setup_outline(obj, mtoon_config=None, width=None, color=None):
     mod.use_even_offset = True
     mod.use_quality_normals = True
     
-    # Create outline material
+    # Outline material: Emission so it stays flat/dark (no lighting).
     outline_mat = bpy.data.materials.new(name=f"Outline_{obj.name}")
     outline_mat.use_nodes = True
-    bsdf = outline_mat.node_tree.nodes.get("Principled BSDF")
-    if bsdf:
-        bsdf.inputs["Base Color"].default_value = (*color, 1.0)
-        bsdf.inputs["Roughness"].default_value = 1.0
-        bsdf.inputs["Metallic"].default_value = 0.0
+    onodes = outline_mat.node_tree.nodes
+    olinks = outline_mat.node_tree.links
+    for node in list(onodes):
+        onodes.remove(node)
+    emission = onodes.new("ShaderNodeEmission")
+    emission.inputs["Color"].default_value = (*color, 1.0)
+    emission.inputs["Strength"].default_value = 1.0
+    out = onodes.new("ShaderNodeOutputMaterial")
+    olinks.new(emission.outputs["Emission"], out.inputs["Surface"])
     
     obj.data.materials.append(outline_mat)
     mod.material_offset = len(obj.data.materials) - 1

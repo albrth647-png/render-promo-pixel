@@ -103,13 +103,16 @@ def main():
 
     # 1. Create character (armature only: separate parts below are the body)
     print("[1/9] Creating character...")
-    armature, _ = create_base_character(include_body=False)
+    armature = create_base_character()
     head_parts = create_head(armature)
     body_parts = create_body(armature)
     arm_parts = create_arms(armature)
     leg_parts = create_legs(armature)
     hair = create_hair(head_parts["head"])
-    face_keys = setup_face_expressions(head_parts["head"], head_parts["mouth"])
+    face_keys = setup_face_expressions(
+        head_parts["head"], head_parts["mouth"],
+        eyes=[head_parts["left_eye"], head_parts["right_eye"]],
+    )
     set_expression(head_parts["head"], head_parts["mouth"], "smile", 1.0)
 
     # 2. Apply clothing

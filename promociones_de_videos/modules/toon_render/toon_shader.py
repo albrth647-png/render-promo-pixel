@@ -104,30 +104,60 @@ def apply_toon_shader_to_object(obj, mtoon_config):
         material: The created material
     """
     vrm_props = mtoon_config_to_vrm_properties(mtoon_config)
-    
+
+    lit = tuple(mtoon_config.lit_color)
+    shade = tuple(getattr(mtoon_config, "shade_color", None) or tuple(c * 0.45 for c in lit))
+
     mat = bpy.data.materials.new(name=f"Toon_{obj.name}")
     mat.use_nodes = True
     nodes = mat.node_tree.nodes
     links = mat.node_tree.links
-    
+
     for node in list(nodes):
         nodes.remove(node)
-    
-    bsdf = nodes.new("ShaderNodeBsdfPrincipled")
-    bsdf.location = (0, 0)
-    bsdf.inputs["Base Color"].default_value = (*mtoon_config.lit_color, 1.0)
-    bsdf.inputs["Roughness"].default_value = 1.0 - mtoon_config.lit_shade_toony * 0.5
-    bsdf.inputs["Metallic"].default_value = 0.0
-    
+
+    # Real cel shading (EEVEE only): Diffuse BSDF -> Shader to RGB ->
+    # 2-step ColorRamp (Constant) -> Mix(shade/lit) -> Emission.
+    diffuse = nodes.new("ShaderNodeBsdfDiffuse")
+    diffuse.location = (-700, 0)
+    diffuse.inputs["Color"].default_value = (1.0, 1.0, 1.0, 1.0)
+
+    s2rgb = nodes.new("ShaderNodeShaderToRGB")
+    s2rgb.location = (-500, 0)
+    links.new(diffuse.outputs["BSDF"], s2rgb.inputs["Shader"])
+
+    ramp = nodes.new("ShaderNodeValToRGB")
+    ramp.location = (-300, 0)
+    ramp.color_ramp.interpolation = "CONSTANT"
+    # Hard light/shade cut; toony controls where the cut sits.
+    threshold = max(0.05, min(0.95, float(getattr(mtoon_config, "lit_shade_toony", 0.9)) * 0.5))
+    ramp.color_ramp.elements[0].position = 0.0
+    ramp.color_ramp.elements[0].color = (0.0, 0.0, 0.0, 1.0)
+    ramp.color_ramp.elements[1].position = threshold
+    ramp.color_ramp.elements[1].color = (1.0, 1.0, 1.0, 1.0)
+    links.new(s2rgb.outputs["Color"], ramp.inputs["Fac"])
+
+    mix = nodes.new("ShaderNodeMixRGB")
+    mix.blend_type = "MIX"
+    mix.location = (-50, 0)
+    mix.inputs[1].default_value = (*shade, 1.0)
+    mix.inputs[2].default_value = (*lit, 1.0)
+    links.new(ramp.outputs["Color"], mix.inputs[0])
+
+    emission = nodes.new("ShaderNodeEmission")
+    emission.location = (180, 0)
+    emission.inputs["Strength"].default_value = 1.0
+    links.new(mix.outputs["Color"], emission.inputs["Color"])
+
     output = nodes.new("ShaderNodeOutputMaterial")
-    output.location = (300, 0)
-    links.new(bsdf.outputs["BSDF"], output.inputs["Surface"])
-    
+    output.location = (380, 0)
+    links.new(emission.outputs["Emission"], output.inputs["Surface"])
+
     if obj.data.materials:
         obj.data.materials[0] = mat
     else:
         obj.data.materials.append(mat)
-    
+
     obj["mtoon_vrm_props"] = vrm_props
-    
+
     return mat
