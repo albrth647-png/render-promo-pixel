@@ -1,0 +1,72 @@
+name: Pack Smoke Test 3D (CC0)
+
+on:
+  workflow_dispatch:
+    inputs:
+      pack:
+        description: "Pack id from assets/packs/manifest.json"
+        required: false
+        default: "vuena_hero"
+
+jobs:
+  pack-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Install Blender 4.2 LTS
+        run: |
+          wget -q https://download.blender.org/release/Blender4.2/blender-4.2.0-linux-x64.tar.xz
+          tar -xf blender-4.2.0-linux-x64.tar.xz
+          echo "$PWD/blender-4.2.0-linux-x64" >> $GITHUB_PATH
+
+      - name: Install GL libs for EEVEE (headless)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libegl1 libgl1 libgl1-mesa-dri libgles2 libosmesa6
+
+      - name: Clone repos
+        run: |
+          mkdir -p /tmp/assets
+          git clone --depth 1 https://github.com/hrabanazviking/Hamr.git /tmp/assets/hamr
+          git clone --depth 1 https://github.com/starryark/3d-assisted-illustration.git /tmp/assets/starryark
+          git clone --depth 1 https://github.com/Kitolochi/cinematic-pipeline.git /tmp/assets/cinematic_pipeline
+          git clone --depth 1 https://github.com/DadStay/TheFlatStory.git /tmp/assets/theflatstory
+
+      - name: Verify repos and pack files
+        run: |
+          test -f /tmp/assets/hamr/src/hamr/materials/mtoon.py || exit 1
+          test -f /tmp/assets/starryark/ia/lighting.py || exit 1
+          test -f /tmp/assets/cinematic_pipeline/src/cinematic_pipeline/core/camera.py || exit 1
+          test -f /tmp/assets/theflatstory/skills/theflatstory-3d-shorts/scripts/captions_and_callouts.py || exit 1
+          test -f promociones_de_videos/assets/packs/manifest.json || { echo "manifest missing"; exit 1; }
+          test -f promociones_de_videos/assets/packs/vuena/blocky_01_hero.glb || { echo "pack glb missing"; exit 1; }
+          echo "All repos and packs verified"
+
+      - name: Pack smoke render (2 frames)
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          MESA_LOADER_DRIVER_OVERRIDE: "llvmpipe"
+          HAMR_PATH: /tmp/assets/hamr/src
+          STARRYARK_PATH: /tmp/assets/starryark
+          CINEMATIC_PATH: /tmp/assets/cinematic_pipeline/src
+          THEFLATSTORY_PATH: /tmp/assets/theflatstory/skills/theflatstory-3d-shorts/scripts
+        run: |
+          mkdir -p /tmp/pack_smoke
+          blender --background --python promociones_de_videos/render_promo.py -- \
+            --start-frame 1 --end-frame 2 \
+            --output-dir /tmp/pack_smoke \
+            --character-source pack \
+            --pack-character "${{ inputs.pack }}" \
+            --hamr-path /tmp/assets/hamr/src \
+            --starryark-path /tmp/assets/starryark \
+            --cinematic-path /tmp/assets/cinematic_pipeline/src \
+            --theflatstory-path /tmp/assets/theflatstory/skills/theflatstory-3d-shorts/scripts
+
+      - name: Upload pack smoke frames
+        uses: actions/upload-artifact@v4
+        with:
+          name: pack-smoke-frames
+          path: /tmp/pack_smoke/*.png
+          retention-days: 7

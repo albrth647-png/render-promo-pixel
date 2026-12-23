@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "packs": [
+    {
+      "id": "vuena_hero",
+      "name": "Vuena Blocky Hero",
+      "type": "character",
+      "path": "vuena/blocky_01_hero.glb",
+      "license": "CC0-1.0",
+      "source": "https://github.com/Vuena/free-low-poly-characters-cc0",
+      "target_height_m": 1.7,
+      "yaw_deg": 180,
+      "clip": "walk",
+      "notes": "8 characters share one 22-bone Mixamo-compatible rig and 10 clips."
+    }
+  ]
+}

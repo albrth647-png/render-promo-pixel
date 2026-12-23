@@ -28,6 +28,8 @@ parser.add_argument("--hamr-path", type=str, default="/tmp/assets/hamr/src")
 parser.add_argument("--starryark-path", type=str, default="/tmp/assets/starryark")
 parser.add_argument("--cinematic-path", type=str, default="/tmp/assets/cinematic_pipeline/src")
 parser.add_argument("--theflatstory-path", type=str, default="/tmp/assets/theflatstory/skills/theflatstory-3d-shorts/scripts")
+parser.add_argument("--character-source", type=str, default="procedural", choices=["procedural", "pack"], help="Build the character in code or load a committed CC0 pack")
+parser.add_argument("--pack-character", type=str, default="vuena_hero", help="Pack id from assets/packs/manifest.json")
 args = parser.parse_args(argv)
 
 # Set environment variables for modules
@@ -90,6 +92,8 @@ from modules.animation.anim_arms import animate_arms
 
 from modules.rendering.render_config import configure_render
 
+from modules.assets.pack_loader import load_character_pack, setup_pack_walk
+
 from modules.utils.verify import verify_frames
 
 
@@ -101,34 +105,44 @@ def main():
     print(f"Output: {args.output_dir}")
     print("=" * 60)
 
-    # 1. Create character (armature only: separate parts below are the body)
+    # 1. Create character (procedural in code, or committed CC0 pack)
     print("[1/9] Creating character...")
-    armature = create_base_character()
-    head_parts = create_head(armature)
-    body_parts = create_body(armature)
-    arm_parts = create_arms(armature)
-    leg_parts = create_legs(armature)
-    hair = create_hair(head_parts["head"])
-    face_keys = setup_face_expressions(
-        head_parts["head"], head_parts["mouth"],
-        eyes=[head_parts["left_eye"], head_parts["right_eye"]],
-    )
-    set_expression(head_parts["head"], head_parts["mouth"], "smile", 1.0)
+    if args.character_source == "pack":
+        print(f"Loading CC0 character pack: {args.pack_character}")
+        pack = load_character_pack(args.pack_character)
+        armature = pack["armature"]
+        pack_root = pack["root"]
+        character_meshes = pack["meshes"]
+        pixel_config = create_pixel_toon_config()
+    else:
+        pack_root = None
+        armature = create_base_character()
+        head_parts = create_head(armature)
+        body_parts = create_body(armature)
+        arm_parts = create_arms(armature)
+        leg_parts = create_legs(armature)
+        hair = create_hair(head_parts["head"])
+        face_keys = setup_face_expressions(
+            head_parts["head"], head_parts["mouth"],
+            eyes=[head_parts["left_eye"], head_parts["right_eye"]],
+        )
+        set_expression(head_parts["head"], head_parts["mouth"], "smile", 1.0)
 
-    # 2. Apply clothing
-    print("[2/9] Applying clothing...")
-    materials = apply_clothing(body_parts["torso"], arm_parts, leg_parts)
+        # 2. Apply clothing
+        print("[2/9] Applying clothing...")
+        materials = apply_clothing(body_parts["torso"], arm_parts, leg_parts)
 
-    # 3. Apply toon shader (from Hamr)
-    print("[3/9] Applying toon shader (Hamr MToon)...")
-    pixel_config = create_pixel_toon_config()
-    skin_config = create_skin_toon_config()
-    apply_toon_shader_to_object(head_parts["head"], skin_config)
-    apply_toon_shader_to_object(body_parts["torso"], pixel_config)
+        # 3. Apply toon shader (from Hamr)
+        print("[3/9] Applying toon shader (Hamr MToon)...")
+        pixel_config = create_pixel_toon_config()
+        skin_config = create_skin_toon_config()
+        apply_toon_shader_to_object(head_parts["head"], skin_config)
+        apply_toon_shader_to_object(body_parts["torso"], pixel_config)
 
-    # Thick toon outlines (Hamr outline params)
-    for part in [head_parts["head"], body_parts["torso"]] + list(arm_parts.values()):
-        setup_outline(part, pixel_config)
+        # Thick toon outlines (Hamr outline params)
+        for part in [head_parts["head"], body_parts["torso"]] + list(arm_parts.values()):
+            setup_outline(part, pixel_config)
+        character_meshes = [head_parts["head"], body_parts["torso"]] + list(arm_parts.values())
 
     # 4. Create scene
     print("[4/9] Creating scene...")
@@ -148,7 +162,7 @@ def main():
     print("[5/9] Setting up lighting (starryark)...")
     setup_hdri(strength=0.5)
     lights = setup_sunset_lighting()
-    setup_rim_light(body_parts["torso"], pixel_config)
+    setup_rim_light(character_meshes[0], pixel_config)
     setup_toon_shadows(bpy.context.scene, pixel_config)
     setup_fog()
 
@@ -159,18 +173,24 @@ def main():
     set_fov(camera)
     setup_dof(camera, focus_object=armature)
 
-    # 7. Animate (phiat + deer_me params; arms via anim_arms)
+    # 7. Animate (pack clip+root motion, or procedural walk)
     print("[7/9] Creating animation...")
-    walk_duration = PHIAT_WALK_PARAMS["natural"]["duration"]
-    create_walk_animation(
-        armature, style="natural",
-        start_frame=args.start_frame, end_frame=args.end_frame,
-    )
-    animate_arms(
-        armature,
-        start_frame=args.start_frame, end_frame=args.end_frame,
-        walk_duration=walk_duration,
-    )
+    if args.character_source == "pack":
+        setup_pack_walk(
+            armature, start_frame=args.start_frame,
+            end_frame=args.end_frame, root=pack_root,
+        )
+    else:
+        walk_duration = PHIAT_WALK_PARAMS["natural"]["duration"]
+        create_walk_animation(
+            armature, style="natural",
+            start_frame=args.start_frame, end_frame=args.end_frame,
+        )
+        animate_arms(
+            armature,
+            start_frame=args.start_frame, end_frame=args.end_frame,
+            walk_duration=walk_duration,
+        )
     setup_camera_shake(camera)
 
     # 8. Configure render (from cinematic-pipeline)

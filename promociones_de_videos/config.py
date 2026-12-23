@@ -1,6 +1,11 @@
 # Configuration for Píxel promo video
 # All values are constants - no magic numbers in code
 
+import os
+
+# Pre-made CC0 3D packs (committed in the repo, no network at render time)
+PACKS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "packs")
+
 # Video dimensions (9:16 vertical for TikTok/Reels/Shorts)
 VIDEO_WIDTH = 1080
 VIDEO_HEIGHT = 1920
