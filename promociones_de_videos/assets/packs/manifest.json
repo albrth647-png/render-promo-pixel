@@ -1,17 +1,84 @@
 {
-  "version": 1,
+  "version": 2,
   "packs": [
     {
       "id": "vuena_hero",
       "name": "Vuena Blocky Hero",
       "type": "character",
       "path": "vuena/blocky_01_hero.glb",
+      "sha256": "e3dab46732de9bd67258a4aae10c6268c64cfeea6583e93b35d4aad046847205",
       "license": "CC0-1.0",
       "source": "https://github.com/Vuena/free-low-poly-characters-cc0",
       "target_height_m": 1.7,
       "yaw_deg": 180,
       "clip": "walk",
       "notes": "8 characters share one 22-bone Mixamo-compatible rig and 10 clips."
+    },
+    {
+      "id": "kayquer_street",
+      "name": "Kayquer Low-Poly Street",
+      "type": "scene",
+      "license": "CC0-1.0",
+      "source": "https://github.com/kayquer/kit-cidade-lowpoly",
+      "scale": 2.5,
+      "objects": [
+        {
+          "path": "kayquer_street/ruas/asfalto_reta.glb",
+          "sha256": "bbfa414809f5297af3300ca377dc7e16463a0de4142075c2d4d9c97e4a496ecc",
+          "anchor": "top",
+          "location": [0, 0, 0],
+          "repeat": {"axis": "y", "count": 11, "start": -5.0, "step": 5.0}
+        },
+        {
+          "path": "kayquer_street/ruas/calcada.glb",
+          "sha256": "d73ae399b8da7b089096528431db9ed29919594810ce7dca06e0938cdd0d86f9",
+          "anchor": "top",
+          "location": [-5.0, 0, 0],
+          "repeat": {"axis": "y", "count": 11, "start": -5.0, "step": 5.0}
+        },
+        {
+          "path": "kayquer_street/ruas/calcada.glb",
+          "sha256": "d73ae399b8da7b089096528431db9ed29919594810ce7dca06e0938cdd0d86f9",
+          "anchor": "top",
+          "location": [5.0, 0, 0],
+          "repeat": {"axis": "y", "count": 11, "start": -5.0, "step": 5.0}
+        },
+        {
+          "path": "kayquer_street/edificios/predio_alto.glb",
+          "sha256": "60bb4d1eae24bceabc9d43354a73895c740109282a7f577bb7ee8fc1f4fa33b1",
+          "anchor": "bottom",
+          "location": [-11.0, 0, 0],
+          "repeat": {"axis": "y", "count": 7, "start": -2.0, "step": 7.0}
+        },
+        {
+          "path": "kayquer_street/edificios/predio_misto.glb",
+          "sha256": "5a1747d45390237ea8cb442296d3bdf1afc78b5fe998863d7eff0973038a3ab5",
+          "anchor": "bottom",
+          "location": [11.0, 0, 0],
+          "repeat": {"axis": "y", "count": 7, "start": -2.0, "step": 7.0}
+        },
+        {
+          "path": "kayquer_street/mobiliario/poste_luz.glb",
+          "sha256": "6187c15c04bc8d4883bd1a27a1d9789d98aa7c2599531dca77b9b58e7bf3d61f",
+          "anchor": "bottom",
+          "location": [-3.3, 0, 0],
+          "repeat": {"axis": "y", "count": 6, "start": -3.0, "step": 9.0}
+        },
+        {
+          "path": "kayquer_street/mobiliario/poste_luz.glb",
+          "sha256": "6187c15c04bc8d4883bd1a27a1d9789d98aa7c2599531dca77b9b58e7bf3d61f",
+          "anchor": "bottom",
+          "location": [3.3, 0, 0],
+          "repeat": {"axis": "y", "count": 6, "start": -7.0, "step": 9.0}
+        },
+        {
+          "path": "kayquer_street/mobiliario/banco_praca.glb",
+          "sha256": "72e923e6de5a3558a32e3203d2885213ba39f1c5dbbcc049f7b64fcb38b0b32e",
+          "anchor": "bottom",
+          "location": [3.4, 0, 0],
+          "repeat": {"axis": "y", "count": 4, "start": 0.0, "step": 12.0}
+        }
+      ]
     }
   ]
 }

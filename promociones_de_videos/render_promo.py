@@ -30,6 +30,8 @@ parser.add_argument("--cinematic-path", type=str, default="/tmp/assets/cinematic
 parser.add_argument("--theflatstory-path", type=str, default="/tmp/assets/theflatstory/skills/theflatstory-3d-shorts/scripts")
 parser.add_argument("--character-source", type=str, default="procedural", choices=["procedural", "pack"], help="Build the character in code or load a committed CC0 pack")
 parser.add_argument("--pack-character", type=str, default="vuena_hero", help="Pack id from assets/packs/manifest.json")
+parser.add_argument("--scene-source", type=str, default="procedural", choices=["procedural", "pack"], help="Build the scene in code or load a committed CC0 scene pack")
+parser.add_argument("--pack-scene", type=str, default="kayquer_street", help="Scene pack id from assets/packs/manifest.json")
 args = parser.parse_args(argv)
 
 # Set environment variables for modules
@@ -92,7 +94,7 @@ from modules.animation.anim_arms import animate_arms
 
 from modules.rendering.render_config import configure_render
 
-from modules.assets.pack_loader import load_character_pack, setup_pack_walk
+from modules.assets.pack_loader import load_character_pack, load_scene_pack, setup_pack_walk
 
 from modules.utils.verify import verify_frames
 
@@ -144,19 +146,24 @@ def main():
             setup_outline(part, pixel_config)
         character_meshes = [head_parts["head"], body_parts["torso"]] + list(arm_parts.values())
 
-    # 4. Create scene
+    # 4. Create scene (procedural in code, or committed CC0 scene pack)
     print("[4/9] Creating scene...")
-    street = create_street_scene()
-    ground = create_ground()
-    buildings = create_buildings()
-    props = create_props()
-    sky = create_sky()
-    vegetation = create_vegetation()
+    if args.scene_source == "pack":
+        print(f"Loading CC0 scene pack: {args.pack_scene}")
+        load_scene_pack(args.pack_scene)
+        create_sky()
+    else:
+        street = create_street_scene()
+        ground = create_ground()
+        buildings = create_buildings()
+        props = create_props()
+        sky = create_sky()
+        vegetation = create_vegetation()
 
-    # Scene materials from starryark (asphalt road)
-    toon_materials = create_toon_materials()
-    if ground.get("ground") and ground["ground"].data.materials:
-        ground["ground"].data.materials[0] = toon_materials["road"]
+        # Scene materials from starryark (asphalt road)
+        toon_materials = create_toon_materials()
+        if ground.get("ground") and ground["ground"].data.materials:
+            ground["ground"].data.materials[0] = toon_materials["road"]
 
     # 5. Setup lighting (starryark + HDRI env + rim + shadows)
     print("[5/9] Setting up lighting (starryark)...")

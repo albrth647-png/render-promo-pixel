@@ -4,9 +4,21 @@ on:
   workflow_dispatch:
     inputs:
       pack:
-        description: "Pack id from assets/packs/manifest.json"
+        description: "Character pack id from assets/packs/manifest.json"
         required: false
         default: "vuena_hero"
+      scene_source:
+        description: "Scene source: procedural or pack"
+        required: false
+        type: choice
+        default: "procedural"
+        options:
+          - procedural
+          - pack
+      pack_scene:
+        description: "Scene pack id from assets/packs/manifest.json"
+        required: false
+        default: "kayquer_street"
 
 jobs:
   pack-smoke:
@@ -42,6 +54,7 @@ jobs:
           test -f /tmp/assets/theflatstory/skills/theflatstory-3d-shorts/scripts/captions_and_callouts.py || exit 1
           test -f promociones_de_videos/assets/packs/manifest.json || { echo "manifest missing"; exit 1; }
           test -f promociones_de_videos/assets/packs/vuena/blocky_01_hero.glb || { echo "pack glb missing"; exit 1; }
+          test -f promociones_de_videos/assets/packs/kayquer_street/ruas/asfalto_reta.glb || { echo "scene pack missing"; exit 1; }
           echo "All repos and packs verified"
 
       - name: Pack smoke render (2 frames)
@@ -59,6 +72,8 @@ jobs:
             --output-dir /tmp/pack_smoke \
             --character-source pack \
             --pack-character "${{ inputs.pack }}" \
+            --scene-source "${{ inputs.scene_source }}" \
+            --pack-scene "${{ inputs.pack_scene }}" \
             --hamr-path /tmp/assets/hamr/src \
             --starryark-path /tmp/assets/starryark \
             --cinematic-path /tmp/assets/cinematic_pipeline/src \

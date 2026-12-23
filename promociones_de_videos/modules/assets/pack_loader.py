@@ -3,6 +3,7 @@
 # Packs live in promociones_de_videos/assets/packs/ (no network at render time).
 # All heavy work runs in GitHub Actions.
 
+import hashlib
 import json
 import math
 import os
@@ -33,6 +34,40 @@ def get_pack(pack_id):
         if entry.get("id") == pack_id:
             return entry
     raise KeyError(f"Pack not found in manifest: {pack_id}")
+
+
+def _verify_sha256(rel_path, expected):
+    """Fail-closed: verify a pack file hash when the manifest provides it."""
+    if not expected:
+        return
+    full = os.path.join(config.PACKS_DIR, rel_path)
+    h = hashlib.sha256()
+    with open(full, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    if h.hexdigest() != expected:
+        raise RuntimeError(f"sha256 mismatch for {rel_path}: {h.hexdigest()} != {expected}")
+
+
+def _import_file(path):
+    """Import a 3D file by extension and return the new objects."""
+    ext = os.path.splitext(path)[1].lower()
+    before = set(bpy.data.objects)
+    if ext in (".glb", ".gltf"):
+        bpy.ops.import_scene.gltf(filepath=path)
+    elif ext == ".fbx":
+        bpy.ops.import_scene.fbx(filepath=path)
+    elif ext == ".obj":
+        bpy.ops.wm.obj_import(filepath=path)
+    elif ext == ".blend":
+        with bpy.data.libraries.load(path) as (data_from, data_to):
+            data_to.objects = list(data_from.objects)
+        for obj in data_to.objects:
+            if obj is not None:
+                bpy.context.collection.objects.link(obj)
+    else:
+        raise ValueError(f"Unsupported pack format: {path}")
+    return [o for o in bpy.data.objects if o not in before]
 
 
 def _clear_scene():
@@ -173,12 +208,11 @@ def load_character_pack(pack_id="vuena_hero", target_height=None, yaw_deg=None, 
     glb_path = os.path.join(config.PACKS_DIR, entry["path"])
     if not os.path.isfile(glb_path):
         raise FileNotFoundError(f"Pack file missing: {glb_path}")
+    _verify_sha256(entry["path"], entry.get("sha256"))
 
     _clear_scene()
 
-    before = set(bpy.data.objects)
-    bpy.ops.import_scene.gltf(filepath=glb_path)
-    new_objects = [o for o in bpy.data.objects if o not in before]
+    new_objects = _import_file(glb_path)
     meshes = [o for o in new_objects if o.type == "MESH"]
     armatures = [o for o in new_objects if o.type == "ARMATURE"]
     if not meshes:
@@ -245,6 +279,77 @@ def load_character_pack(pack_id="vuena_hero", target_height=None, yaw_deg=None, 
         "action": action,
         "root": root,
     }
+
+
+def load_scene_pack(pack_id="kayquer_street", apply_toon=True):
+    """Import a scene pack from the manifest (tiles, buildings, props).
+
+    Does not clear the scene: the character is already in it.
+    """
+    entry = get_pack(pack_id)
+    specs = entry.get("objects", [])
+    if not specs:
+        raise RuntimeError(f"Scene pack {pack_id} has no objects")
+    base_scale = float(entry.get("scale", 1.0))
+    total = 0
+
+    for spec in specs:
+        rel = spec["path"]
+        full = os.path.join(config.PACKS_DIR, rel)
+        if not os.path.isfile(full):
+            raise FileNotFoundError(f"Scene pack file missing: {full}")
+        _verify_sha256(rel, spec.get("sha256"))
+
+        loc = spec.get("location", [0.0, 0.0, 0.0])
+        rep = spec.get("repeat")
+        if rep:
+            axis = str(rep.get("axis", "y")).lower()
+            count = int(rep.get("count", 1))
+            start = float(rep.get("start", 0.0))
+            step = float(rep.get("step", 0.0))
+            positions = []
+            for i in range(count):
+                pos = [float(loc[0]), float(loc[1]), float(loc[2])]
+                idx = {"x": 0, "y": 1, "z": 2}.get(axis, 1)
+                pos[idx] = start + i * step
+                positions.append(tuple(pos))
+        else:
+            positions = [(float(loc[0]), float(loc[1]), float(loc[2]))]
+
+        sc = float(spec.get("scale", base_scale))
+        rot_z = float(spec.get("rotation_z", 0.0))
+        anchor = spec.get("anchor", "bottom")
+
+        for (px, py, pz) in positions:
+            objs = _import_file(full)
+            meshes = [o for o in objs if o.type == "MESH"]
+            if not meshes:
+                continue
+
+            root = bpy.data.objects.new(f"SceneRoot_{pack_id}", None)
+            bpy.context.collection.objects.link(root)
+            root.location = (px, py, pz)
+            root.rotation_euler[2] = math.radians(rot_z)
+            root.scale = (sc, sc, sc)
+            for o in objs:
+                if o.parent is None:
+                    o.parent = root
+            bpy.context.view_layer.update()
+
+            minz, maxz = _world_bounds(meshes)
+            root.location.z -= maxz if anchor == "top" else minz
+            bpy.context.view_layer.update()
+
+            if apply_toon:
+                for o in meshes:
+                    for i in range(len(o.data.materials)):
+                        mat = o.data.materials[i]
+                        if mat is not None:
+                            o.data.materials[i] = _toonize_material(mat)
+            total += len(meshes)
+
+    print(f"Scene pack loaded: {pack_id} | meshes={total} | specs={len(specs)}")
+    return {"meshes_count": total}
 
 
 def setup_pack_walk(armature, start_frame=1, end_frame=None, root=None):
