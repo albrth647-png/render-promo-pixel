@@ -110,13 +110,17 @@ def main():
     # 1. Create character (procedural in code, or committed CC0 pack)
     print("[1/9] Creating character...")
     if args.character_source == "pack":
-        print(f"Loading CC0 character pack: {args.pack_character}")
-        pack = load_character_pack(args.pack_character)
-        armature = pack["armature"]
-        pack_root = pack["root"]
-        character_meshes = pack["meshes"]
-        pixel_config = create_pixel_toon_config()
-    else:
+        try:
+            print(f"Loading CC0 character pack: {args.pack_character}")
+            pack = load_character_pack(args.pack_character)
+            armature = pack["armature"]
+            pack_root = pack["root"]
+            character_meshes = pack["meshes"]
+            pixel_config = create_pixel_toon_config()
+        except Exception as exc:
+            print(f"WARNING: character pack failed ({exc}); falling back to procedural")
+            args.character_source = "procedural"
+    if args.character_source == "procedural":
         pack_root = None
         armature = create_base_character()
         head_parts = create_head(armature)
@@ -149,10 +153,14 @@ def main():
     # 4. Create scene (procedural in code, or committed CC0 scene pack)
     print("[4/9] Creating scene...")
     if args.scene_source == "pack":
-        print(f"Loading CC0 scene pack: {args.pack_scene}")
-        load_scene_pack(args.pack_scene)
-        create_sky()
-    else:
+        try:
+            print(f"Loading CC0 scene pack: {args.pack_scene}")
+            load_scene_pack(args.pack_scene)
+            create_sky()
+        except Exception as exc:
+            print(f"WARNING: scene pack failed ({exc}); falling back to procedural")
+            args.scene_source = "procedural"
+    if args.scene_source == "procedural":
         street = create_street_scene()
         ground = create_ground()
         buildings = create_buildings()

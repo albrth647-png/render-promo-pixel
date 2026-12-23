@@ -11,6 +11,30 @@ on:
         description: "Frame final"
         required: false
         default: "900"
+      character_source:
+        description: "Character source: procedural or pack"
+        required: false
+        type: choice
+        default: "procedural"
+        options:
+          - procedural
+          - pack
+      pack_character:
+        description: "Character pack id"
+        required: false
+        default: "vuena_hero"
+      scene_source:
+        description: "Scene source: procedural or pack"
+        required: false
+        type: choice
+        default: "procedural"
+        options:
+          - procedural
+          - pack
+      pack_scene:
+        description: "Scene pack id"
+        required: false
+        default: "kayquer_street"
 
 jobs:
   render:
@@ -67,6 +91,7 @@ jobs:
           test -f /tmp/assets/cinematic_pipeline/src/cinematic_pipeline/core/render.py || { echo "cinematic render.py not found"; exit 1; }
           # Verify TheFlatStory captions exist
           test -f /tmp/assets/theflatstory/skills/theflatstory-3d-shorts/scripts/captions_and_callouts.py || { echo "captions_and_callouts.py not found"; exit 1; }
+          test -f promociones_de_videos/assets/packs/manifest.json || { echo "pack manifest missing"; exit 1; }
           echo "All repo structures verified"
 
       - name: Calculate frame range
@@ -98,6 +123,10 @@ jobs:
             --start-frame ${{ steps.frames.outputs.start }} \
             --end-frame ${{ steps.frames.outputs.end }} \
             --output-dir /tmp/render_output/chunk_${{ matrix.chunk }} \
+            --character-source "${{ inputs.character_source }}" \
+            --pack-character "${{ inputs.pack_character }}" \
+            --scene-source "${{ inputs.scene_source }}" \
+            --pack-scene "${{ inputs.pack_scene }}" \
             --hamr-path /tmp/assets/hamr/src \
             --starryark-path /tmp/assets/starryark \
             --cinematic-path /tmp/assets/cinematic_pipeline/src \
