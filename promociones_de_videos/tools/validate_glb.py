@@ -17,7 +17,10 @@ REQUIRED_BONES = {
     "hip_L", "upper_leg_L", "lower_leg_L", "foot_L",
     "hip_R", "upper_leg_R", "lower_leg_R", "foot_R",
 }
-REQUIRED_ANIMATIONS = {"idle", "walk", "run", "wave", "point", "cheer", "dance"}
+REQUIRED_ANIMATIONS = {
+    "idle", "walk", "walk_bouncy", "walk_march", "run", "wave",
+    "point", "present", "cheer", "dance", "nod", "jump",
+}
 
 
 def load_glb_json(path):
