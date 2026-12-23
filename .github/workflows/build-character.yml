@@ -1,0 +1,48 @@
+name: Build Character Pack (Mio)
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit_output:
+        description: "Commit generated pack back to the branch (true/false)"
+        required: false
+        default: "false"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Install Blender 4.2 LTS
+        run: |
+          wget -q https://download.blender.org/release/Blender4.2/blender-4.2.0-linux-x64.tar.xz
+          tar -xf blender-4.2.0-linux-x64.tar.xz
+          echo "$PWD/blender-4.2.0-linux-x64" >> $GITHUB_PATH
+
+      - name: Build Mio character pack
+        run: |
+          mkdir -p /tmp/mio_preview
+          blender --background --factory-startup \
+            --python promociones_de_videos/tools/build_mio_pack.py -- \
+            --source promociones_de_videos/mio/hy3d-model.glb \
+            --out-glb promociones_de_videos/assets/packs/mio/mio_character.glb \
+            --preview-dir /tmp/mio_preview \
+            --decimate-ratio 0.40
+          test -s promociones_de_videos/assets/packs/mio/mio_character.glb
+
+      - name: Validate GLB (animations, rig, morph targets)
+        run: |
+          python3 promociones_de_videos/tools/validate_glb.py \
+            promociones_de_videos/assets/packs/mio/mio_character.glb
+
+      - name: Upload pack artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: mio-character-pack
+          path: |
+            promociones_de_videos/assets/packs/mio/mio_character.glb
+            promociones_de_videos/assets/packs/mio/mio_character_meta.json
+            /tmp/mio_preview/*.png
+          retention-days: 14

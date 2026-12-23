@@ -253,13 +253,21 @@ def load_character_pack(pack_id="vuena_hero", target_height=None, yaw_deg=None, 
                     continue
                 obj.data.materials[i] = _toonize_material(mat)
 
-    # Assign the looping clip action.
+    # Assign the looping clip action. Clear any NLA tracks created by the
+    # glTF importer so they don't blend over our selected action.
     action = _find_action(clip)
     if action is not None:
         if armature.animation_data is None:
             armature.animation_data_create()
+        try:
+            for track in list(armature.animation_data.nla_tracks):
+                armature.animation_data.nla_tracks.remove(track)
+        except Exception:
+            pass
         armature.animation_data.action = action
         _loop_action(action)
+    else:
+        print(f"WARNING: clip '{clip}' not found in pack {pack_id}; actions={[a.name for a in bpy.data.actions]}")
 
     # Root empty for forward motion (keeps the pack action clean).
     root = bpy.data.objects.new("PackRoot", None)

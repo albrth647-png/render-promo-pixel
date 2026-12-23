@@ -30,6 +30,8 @@ parser.add_argument("--cinematic-path", type=str, default="/tmp/assets/cinematic
 parser.add_argument("--theflatstory-path", type=str, default="/tmp/assets/theflatstory/skills/theflatstory-3d-shorts/scripts")
 parser.add_argument("--character-source", type=str, default="procedural", choices=["procedural", "pack"], help="Build the character in code or load a committed CC0 pack")
 parser.add_argument("--pack-character", type=str, default="vuena_hero", help="Pack id from assets/packs/manifest.json")
+parser.add_argument("--character-clip", type=str, default=None, help="Override the character pack clip/action (idle, walk, run, wave, point, cheer, dance)")
+parser.add_argument("--expression", type=str, default="smile", help="Facial expression for expressive packs (smile, happy, wink, surprised, angry, sad, blink, neutral)")
 parser.add_argument("--scene-source", type=str, default="procedural", choices=["procedural", "pack"], help="Build the scene in code or load a committed CC0 scene pack")
 parser.add_argument("--pack-scene", type=str, default="kayquer_street", help="Scene pack id from assets/packs/manifest.json")
 args = parser.parse_args(argv)
@@ -60,7 +62,11 @@ from modules.character.arms import create_arms
 from modules.character.legs import create_legs
 from modules.character.clothing_teal import apply_clothing
 from modules.character.hair import create_hair
-from modules.character.face_expressions import setup_face_expressions, set_expression
+from modules.character.face_expressions import (
+    setup_face_expressions,
+    set_expression,
+    apply_pack_expression,
+)
 
 from modules.toon_render.toon_shader import (
     create_pixel_toon_config,
@@ -111,12 +117,14 @@ def main():
     print("[1/9] Creating character...")
     if args.character_source == "pack":
         try:
-            print(f"Loading CC0 character pack: {args.pack_character}")
-            pack = load_character_pack(args.pack_character)
+            print(f"Loading character pack: {args.pack_character}")
+            pack = load_character_pack(args.pack_character, clip=args.character_clip)
             armature = pack["armature"]
             pack_root = pack["root"]
             character_meshes = pack["meshes"]
             pixel_config = create_pixel_toon_config()
+            if args.expression:
+                apply_pack_expression(args.expression)
         except Exception as exc:
             print(f"WARNING: character pack failed ({exc}); falling back to procedural")
             args.character_source = "procedural"

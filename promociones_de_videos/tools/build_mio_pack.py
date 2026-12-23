@@ -1,0 +1,1248 @@
+#!/usr/bin/env python3
+"""build_mio_pack.py — Turn the user's static Hy3D base mesh into a reusable
+rigged + animated + expressive toon character pack.
+
+Run inside Blender 4.2 headless:
+
+    blender --background --factory-startup --python \
+        promociones_de_videos/tools/build_mio_pack.py -- \
+        --source promociones_de_videos/mio/hy3d-model.glb \
+        --out-glb promociones_de_videos/assets/packs/mio/mio_character.glb \
+        --preview-dir /tmp/mio_preview
+
+The source mesh (mio/hy3d-model.glb) has:
+  - 1 unrigged mesh, ~40k tris, no UVs/materials/normals/animations.
+  - glTF Y-up, centered, facing +Z, 1.96 m tall.
+
+Output character:
+  - 1.70 m tall, Z-up in Blender, faces +Y, feet at z=0, origin at feet/center.
+  - Canonical 21-bone rig using the same names as modules/character/base_character.py
+    (root, spine, chest, neck, head, shoulder/upper_arm/lower_arm/hand_L/R,
+     hip/upper_leg/lower_leg/foot_L/R).
+  - Deterministic region-based skin weights (big chibi head stays rigid).
+  - Clean stylized palette: skin, teal hoodie, dark pants, shoes, plum hair.
+  - Toon eyes (white + pupil + highlight), eyebrows, mouth with real shape keys
+    (`smile`, `frown`, `open`) and eye `blink` shape keys.
+  - Accessories: hair cap + bangs, hoodie collar, orange drawstrings.
+  - Looping actions: idle, walk, run, wave, point, cheer, dance.
+  - Exported as GLB with skins + all actions + morph targets (shape keys).
+"""
+
+import argparse
+import json
+import math
+import os
+import sys
+
+import bpy
+import bmesh
+from mathutils import Vector, Quaternion
+
+
+# ----------------------------------------------------------------------------
+# Args
+# ----------------------------------------------------------------------------
+
+def parse_args():
+    argv = sys.argv
+    if "--" in argv:
+        argv = argv[argv.index("--") + 1:]
+    else:
+        argv = []
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--source", required=True)
+    parser.add_argument("--out-glb", required=True)
+    parser.add_argument("--preview-dir", default="")
+    parser.add_argument("--decimate-ratio", type=float, default=0.40)
+    parser.add_argument("--no-preview", action="store_true")
+    return parser.parse_args(argv)
+
+
+# ----------------------------------------------------------------------------
+# Constants (Píxel / Mio palette)
+# ----------------------------------------------------------------------------
+
+TARGET_HEIGHT = 1.70
+FPS = 30
+
+COLORS = {
+    "skin":        (1.00, 0.78, 0.64, 1.0),
+    "hoodie":      (0.078, 0.722, 0.651, 1.0),   # #14b8a6 teal
+    "hoodie_dark": (0.043, 0.490, 0.450, 1.0),
+    "orange":      (1.000, 0.549, 0.000, 1.0),   # #ff8c00
+    "pants":       (0.115, 0.125, 0.210, 1.0),
+    "shoes":       (0.045, 0.045, 0.075, 1.0),
+    "hair":        (0.095, 0.078, 0.200, 1.0),   # dark plum
+    "ink":         (0.118, 0.106, 0.294, 1.0),   # #1e1b4b plum ink
+    "eye_white":   (0.985, 0.975, 0.955, 1.0),
+    "pupil":       (0.055, 0.045, 0.130, 1.0),
+    "highlight":   (1.00, 1.00, 1.00, 1.0),
+    "mouth":       (0.300, 0.090, 0.150, 1.0),
+    "blush":       (1.00, 0.58, 0.55, 1.0),
+}
+
+
+# ----------------------------------------------------------------------------
+# Mesh / object helpers
+# ----------------------------------------------------------------------------
+
+def reset_scene():
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    scene.render.fps = FPS
+    scene.render.fps_base = 1.0
+    scene.unit_settings.system = "METRIC"
+    scene.unit_settings.scale_length = 1.0
+
+
+def set_active(obj):
+    bpy.ops.object.select_all(action="DESELECT")
+    obj.select_set(True)
+    bpy.context.view_layer.objects.active = obj
+
+
+def apply_transforms(obj):
+    set_active(obj)
+    bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
+
+
+def make_material(name, color, roughness=0.7):
+    mat = bpy.data.materials.new(name=name)
+    mat.use_nodes = True
+    bsdf = mat.node_tree.nodes.get("Principled BSDF")
+    if bsdf:
+        bsdf.inputs["Base Color"].default_value = color
+        bsdf.inputs["Roughness"].default_value = roughness
+        bsdf.inputs["Metallic"].default_value = 0.0
+    return mat
+
+
+def smoothstep(a, b, x):
+    if a == b:
+        return 0.0 if x < a else 1.0
+    t = max(0.0, min(1.0, (x - a) / (b - a)))
+    return t * t * (3.0 - 2.0 * t)
+
+
+def add_armature_modifier(obj, armature, bone_name=None):
+    vg = obj.vertex_groups.new(name=bone_name or "head")
+    vg.add([v.index for v in obj.data.vertices], 1.0, "REPLACE")
+    mod = obj.modifiers.new(name="Armature", type="ARMATURE")
+    mod.object = armature
+    mod.use_vertex_groups = True
+    obj.parent = armature
+    obj.matrix_parent_inverse = armature.matrix_world.inverted()
+    return mod
+
+
+# ----------------------------------------------------------------------------
+# 1. Import / normalize base mesh
+# ----------------------------------------------------------------------------
+
+def import_and_normalize(source_path, decimate_ratio):
+    bpy.ops.import_scene.gltf(filepath=source_path)
+    meshes = [o for o in bpy.context.scene.objects if o.type == "MESH"]
+    if not meshes:
+        raise RuntimeError("No mesh imported from source GLB")
+    body = meshes[0]
+    body.name = "MioBody"
+
+    # Join if the file contains multiple meshes (our source has one).
+    if len(meshes) > 1:
+        set_active(body)
+        for o in meshes:
+            o.select_set(True)
+        bpy.ops.object.join()
+
+    apply_transforms(body)
+
+    # Source faces +Z in glTF. Blender's glTF importer converts Y-up -> Z-up
+    # (+Z gltf -> -Y blender). Rotate 180° around Z so the face looks +Y
+    # (same convention as the procedural Píxel rig).
+    body.rotation_euler[2] = math.pi
+    bpy.ops.object.transform_apply(rotation=True)
+
+    # Clean: weld doubles, recalc normals, smooth shading.
+    set_active(body)
+    bpy.ops.object.mode_set(mode="EDIT")
+    bpy.ops.mesh.select_all(action="SELECT")
+    bpy.ops.mesh.remove_doubles(threshold=0.0004)
+    bpy.ops.mesh.normals_make_consistent(inside=False)
+    bpy.ops.object.mode_set(mode="OBJECT")
+    bpy.ops.object.shade_smooth()
+
+    # Decimate before rigging (llvmpipe-friendly LOD).
+    if 0.0 < decimate_ratio < 1.0:
+        mod = body.modifiers.new(name="Decimate", type="DECIMATE")
+        mod.decimate_type = "COLLAPSE"
+        mod.ratio = decimate_ratio
+        set_active(body)
+        bpy.ops.object.modifier_apply(modifier=mod.name)
+        bpy.ops.object.shade_smooth()
+
+    # Normalize: height 1.70, feet z=0, x centered on bounds.
+    vb = [v.co.copy() for v in body.data.vertices]
+    minz = min(v.z for v in vb)
+    maxz = max(v.z for v in vb)
+    minx = min(v.x for v in vb)
+    maxx = max(v.x for v in vb)
+    height = maxz - minz
+    scale = TARGET_HEIGHT / height
+    cx = (minx + maxx) * 0.5
+
+    for v in body.data.vertices:
+        v.co.x = (v.co.x - cx) * scale
+        v.co.y = v.co.y * scale
+        v.co.z = (v.co.z - minz) * scale
+
+    body.data.update()
+    bpy.context.view_layer.update()
+
+    # Remove any imported cameras/lights/empties.
+    for o in list(bpy.context.scene.objects):
+        if o is not body and o.type != "MESH":
+            bpy.data.objects.remove(o, do_unlink=True)
+
+    body.location = (0, 0, 0)
+    body.rotation_euler = (0, 0, 0)
+    body.scale = (1, 1, 1)
+
+    print(
+        f"Base mesh normalized: verts={len(body.data.vertices)} "
+        f"polys={len(body.data.polygons)} height={TARGET_HEIGHT:.2f}"
+    )
+    return body
+
+
+def analyze_landmarks(body):
+    """Measure head box and front surface from normalized body vertices."""
+    pts = [v.co.copy() for v in body.data.vertices]
+    head_pts = [p for p in pts if p.z > 1.165]
+    if not head_pts:
+        head_pts = [p for p in pts if p.z > 1.1]
+    hx0, hx1 = min(p.x for p in head_pts), max(p.x for p in head_pts)
+    hy0, hy1 = min(p.y for p in head_pts), max(p.y for p in head_pts)
+    hz0, hz1 = min(p.z for p in head_pts), max(p.z for p in head_pts)
+    head = {
+        "cx": (hx0 + hx1) * 0.5,
+        "cy": (hy0 + hy1) * 0.5,
+        "cz": (hz0 + hz1) * 0.5,
+        "rx": (hx1 - hx0) * 0.5,
+        "ry": (hy1 - hy0) * 0.5,
+        "rz": (hz1 - hz0) * 0.5,
+        "top": hz1,
+        "bottom": hz0,
+    }
+
+    def front_y(x, z, radius=0.075):
+        best = None
+        for p in pts:
+            if abs(p.x - x) <= radius and abs(p.z - z) <= radius:
+                if best is None or p.y > best:
+                    best = p.y
+        if best is None:
+            best = head["cy"] + head["ry"]
+        return best
+
+    head["front_y"] = front_y
+    print("Head box:", {k: round(v, 3) if isinstance(v, float) else v for k, v in head.items() if k != "front_y"})
+    return head
+
+
+# ----------------------------------------------------------------------------
+# 2. Materials on base mesh (palette regions)
+# ----------------------------------------------------------------------------
+
+def assign_body_materials(body):
+    mats = {
+        "skin": make_material("Mio_Skin", COLORS["skin"], 0.65),
+        "hoodie": make_material("Mio_Hoodie", COLORS["hoodie"], 0.70),
+        "pants": make_material("Mio_Pants", COLORS["pants"], 0.80),
+        "shoes": make_material("Mio_Shoes", COLORS["shoes"], 0.60),
+    }
+    order = ["skin", "hoodie", "pants", "shoes"]
+    body.data.materials.clear()
+    for key in order:
+        body.data.materials.append(mats[key])
+
+    for poly in body.data.polygons:
+        c = poly.center
+        z = c.z
+        ax = abs(c.x)
+        if z > 1.150:
+            idx = 0  # skin (head + neck)
+        elif z < 0.130:
+            idx = 3  # shoes
+        elif ax > 0.270 and z > 0.360:
+            # Arms: hands below the cuff, teal sleeves above.
+            idx = 0 if z < 0.540 else 1
+        elif z < 0.440:
+            idx = 2  # pants
+        else:
+            idx = 1  # teal hoodie
+        poly.material_index = idx
+    body.data.update()
+    return mats
+
+
+# ----------------------------------------------------------------------------
+# 3. Canonical armature
+# ----------------------------------------------------------------------------
+
+BONE_NAMES = [
+    "root", "spine", "chest", "neck", "head",
+    "shoulder_L", "upper_arm_L", "lower_arm_L", "hand_L",
+    "shoulder_R", "upper_arm_R", "lower_arm_R", "hand_R",
+    "hip_L", "upper_leg_L", "lower_leg_L", "foot_L",
+    "hip_R", "upper_leg_R", "lower_leg_R", "foot_R",
+]
+
+
+def build_armature(head):
+    arm_data = bpy.data.armatures.new("MioArmature")
+    arm = bpy.data.objects.new("MioArmature", arm_data)
+    bpy.context.collection.objects.link(arm)
+    set_active(arm)
+    bpy.ops.object.mode_set(mode="EDIT")
+    eb = arm_data.edit_bones
+
+    def add(name, head_pos, tail_pos, parent=None):
+        b = eb.new(name)
+        b.head = Vector(head_pos)
+        b.tail = Vector(tail_pos)
+        b.roll = 0.0
+        if parent:
+            b.parent = eb[parent]
+        b.use_connect = False
+        b.use_deform = True
+        return b
+
+    # Central chain
+    add("root",  (0, 0, 0.52), (0, 0, 0.62))
+    add("spine", (0, 0, 0.55), (0, 0, 0.82), "root")
+    add("chest", (0, 0, 0.82), (0, 0, 1.06), "spine")
+    add("neck",  (0, 0, 1.06), (0, 0, 1.16), "chest")
+    add("head",  (0, head["cy"] * 0.3, 1.16), (0, head["cy"], 1.60), "neck")
+
+    # Arms (L = -X, R = +X; character faces +Y)
+    for side, s in (("L", -1.0), ("R", 1.0)):
+        add(f"shoulder_{side}",  (s * 0.07, 0.0, 1.05), (s * 0.24, 0.0, 1.04), "chest")
+        add(f"upper_arm_{side}", (s * 0.24, 0.0, 1.03), (s * 0.33, 0.0, 0.80), f"shoulder_{side}")
+        add(f"lower_arm_{side}", (s * 0.33, 0.0, 0.80), (s * 0.40, 0.0, 0.58), f"upper_arm_{side}")
+        add(f"hand_{side}",      (s * 0.40, 0.0, 0.58), (s * 0.43, 0.0, 0.45), f"lower_arm_{side}")
+
+    # Legs
+    for side, s in (("L", -1.0), ("R", 1.0)):
+        add(f"hip_{side}",       (s * 0.055, 0.0, 0.51), (s * 0.11, 0.0, 0.44), "root")
+        add(f"upper_leg_{side}", (s * 0.11, 0.0, 0.44), (s * 0.125, 0.0, 0.23), f"hip_{side}")
+        add(f"lower_leg_{side}", (s * 0.125, 0.0, 0.23), (s * 0.135, 0.0, 0.075), f"upper_leg_{side}")
+        add(f"foot_{side}",      (s * 0.135, 0.02, 0.075), (s * 0.135, 0.24, 0.035), f"lower_leg_{side}")
+
+    bpy.ops.object.mode_set(mode="OBJECT")
+    arm.show_in_front = True
+    for pb in arm.pose.bones:
+        pb.rotation_mode = "QUATERNION"
+    return arm
+
+
+# ----------------------------------------------------------------------------
+# 4. Deterministic skin weights
+# ----------------------------------------------------------------------------
+
+def assign_body_weights(body, arm):
+    # Create all vertex groups in canonical order.
+    groups = {name: body.vertex_groups.new(name=name) for name in BONE_NAMES}
+
+    def add_weight(v, weights):
+        total = sum(weights.values())
+        if total <= 0:
+            weights = {"root": 1.0}
+            total = 1.0
+        for name, w in weights.items():
+            if w <= 0:
+                continue
+            groups[name].add([v.index], w / total, "REPLACE")
+
+    for v in body.data.vertices:
+        x, y, z = v.co
+        side = "L" if x < 0 else "R"
+        ax = abs(x)
+
+        # --- Head / neck / upper torso ---
+        if z >= 1.17:
+            add_weight(v, {"head": 1.0})
+            continue
+        if z >= 1.10:
+            h = smoothstep(1.10, 1.17, z)
+            add_weight(v, {"head": h, "neck": 1.0 - h})
+            continue
+        if z >= 1.02:
+            n = smoothstep(1.02, 1.10, z)
+            add_weight(v, {"neck": n * 0.65, "chest": 1.0 - n * 0.65})
+            continue
+
+        # --- Arms (separated from torso by gap around |x| ~ 0.27) ---
+        is_arm = ax > 0.265 and z > 0.36
+        if is_arm:
+            # Blend chain along height: upper arm -> lower arm -> hand.
+            w_lower = 1.0 - smoothstep(0.74, 0.86, z)   # 1 below elbow
+            w_hand = 1.0 - smoothstep(0.53, 0.63, z)    # 1 below wrist
+            # Upper arm full above elbow; lower arm between; hand at bottom.
+            w_upper = 1.0 - w_lower
+            w_lower_only = max(0.0, w_lower - w_hand)
+            w_hand_only = w_hand
+            # Shoulder cap blend near top.
+            if z > 0.98:
+                sh = smoothstep(0.98, 1.07, z) * 0.5
+                add_weight(v, {
+                    f"shoulder_{side}": sh,
+                    f"upper_arm_{side}": max(0.0, 1.0 - sh),
+                })
+            else:
+                add_weight(v, {
+                    f"upper_arm_{side}": w_upper,
+                    f"lower_arm_{side}": w_lower_only,
+                    f"hand_{side}": w_hand_only,
+                })
+            continue
+
+        # --- Legs ---
+        if z < 0.455:
+            if ax < 0.035 and z > 0.22:
+                # crotch/center seam: split softly between both legs
+                side_amt = smoothstep(-0.04, 0.04, x)
+                weights = {}
+                for s_name, f in (("L", 1.0 - side_amt), ("R", side_amt)):
+                    if f <= 0:
+                        continue
+                    w_foot = 1.0 - smoothstep(0.045, 0.105, z)
+                    w_lower = 1.0 - smoothstep(0.18, 0.28, z)
+                    w_upper = 1.0 - smoothstep(0.36, 0.47, z)
+                    w_lower_only = max(0.0, w_lower - w_foot)
+                    w_upper_only = max(0.0, w_upper - w_lower)
+                    w_hip = 1.0 - w_upper
+                    for bone, w in (
+                        (f"hip_{s_name}", w_hip),
+                        (f"upper_leg_{s_name}", w_upper_only),
+                        (f"lower_leg_{s_name}", w_lower_only),
+                        (f"foot_{s_name}", w_foot),
+                    ):
+                        if w > 0:
+                            weights[bone] = weights.get(bone, 0.0) + w * f
+                add_weight(v, weights)
+            else:
+                w_foot = 1.0 - smoothstep(0.045, 0.105, z)
+                w_lower = 1.0 - smoothstep(0.18, 0.28, z)
+                w_upper = 1.0 - smoothstep(0.36, 0.47, z)
+                w_lower_only = max(0.0, w_lower - w_foot)
+                w_upper_only = max(0.0, w_upper - w_lower)
+                w_hip = max(0.0, 1.0 - w_upper)
+                add_weight(v, {
+                    f"hip_{side}": w_hip,
+                    f"upper_leg_{side}": w_upper_only,
+                    f"lower_leg_{side}": w_lower_only,
+                    f"foot_{side}": w_foot,
+                })
+            continue
+
+        # --- Torso core ---
+        if z >= 0.86:
+            add_weight(v, {"chest": 1.0})
+        elif z >= 0.68:
+            c = smoothstep(0.78, 0.90, z)
+            add_weight(v, {"chest": c, "spine": 1.0 - c})
+        elif z >= 0.48:
+            s = smoothstep(0.46, 0.56, z)
+            add_weight(v, {"spine": s, "root": 1.0 - s})
+        else:
+            add_weight(v, {"root": 1.0})
+
+    # Parent + armature modifier.
+    body.parent = arm
+    body.matrix_parent_inverse = arm.matrix_world.inverted()
+    mod = body.modifiers.new(name="Armature", type="ARMATURE")
+    mod.object = arm
+    mod.use_vertex_groups = True
+    print("Body weights assigned.")
+
+
+# ----------------------------------------------------------------------------
+# 5. Face + hair + accessories
+# ----------------------------------------------------------------------------
+
+def create_uv_sphere_local(name, scale, mat, segments=24, rings=14, offset=(0, 0, 0)):
+    bpy.ops.mesh.primitive_uv_sphere_add(radius=1.0, segments=segments, ring_count=rings, location=(0, 0, 0))
+    obj = bpy.context.active_object
+    obj.name = name
+    obj.scale = scale
+    set_active(obj)
+    bpy.ops.object.transform_apply(scale=True)
+    for v in obj.data.vertices:
+        v.co.x += offset[0]
+        v.co.y += offset[1]
+        v.co.z += offset[2]
+    obj.data.update()
+    if isinstance(mat, (list, tuple)):
+        for m in mat:
+            obj.data.materials.append(m)
+    else:
+        obj.data.materials.append(mat)
+    return obj
+
+
+def join_objects(objs, name):
+    bpy.ops.object.select_all(action="DESELECT")
+    for o in objs:
+        o.select_set(True)
+    bpy.context.view_layer.objects.active = objs[0]
+    bpy.ops.object.join()
+    obj = bpy.context.active_object
+    obj.name = name
+    return obj
+
+
+def keep_faces_where(obj, keep_fn):
+    """Delete faces whose center fails keep_fn(center_local); returns obj."""
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    faces = []
+    for f in bm.faces:
+        c = f.calc_center_median()
+        if not keep_fn(c):
+            faces.append(f)
+    if faces:
+        bmesh.ops.delete(bm, geom=faces, context="FACES")
+    # remove loose verts
+    loose = [v for v in bm.verts if not v.link_faces]
+    if loose:
+        bmesh.ops.delete(bm, geom=loose, context="VERTS")
+    bm.to_mesh(obj.data)
+    bm.free()
+    obj.data.update()
+
+
+def solidify(obj, thickness):
+    mod = obj.modifiers.new("Solidify", "SOLIDIFY")
+    mod.thickness = thickness
+    mod.offset = 0.0
+    mod.use_rim = True
+    set_active(obj)
+    bpy.ops.object.modifier_apply(modifier=mod.name)
+
+
+def create_face_and_accessories(body, arm, head):
+    mats = {}
+    mats["eye_white"] = make_material("Mio_EyeWhite", COLORS["eye_white"], 0.35)
+    mats["pupil"] = make_material("Mio_Pupil", COLORS["pupil"], 0.30)
+    mats["highlight"] = make_material("Mio_EyeHighlight", COLORS["highlight"], 0.20)
+    mats["ink"] = make_material("Mio_Ink", COLORS["ink"], 0.55)
+    mats["mouth"] = make_material("Mio_Mouth", COLORS["mouth"], 0.55)
+    mats["hair"] = make_material("Mio_Hair", COLORS["hair"], 0.62)
+    mats["hoodie_dark"] = make_material("Mio_HoodieDark", COLORS["hoodie_dark"], 0.72)
+    mats["orange"] = make_material("Mio_Orange", COLORS["orange"], 0.55)
+    mats["blush"] = make_material("Mio_Blush", COLORS["blush"], 0.80)
+
+    cx, cy = head["cx"], head["cy"]
+    front_y = head["front_y"]
+    eye_z = 1.425
+    eye_dx = 0.108
+
+    created = []
+
+    # ---- Eyes: white sclera + pupil + highlight joined, with blink shape key ----
+    for side, s in (("L", -1.0), ("R", 1.0)):
+        ex = cx + s * eye_dx
+        sy = front_y(ex, eye_z, 0.06)
+        white = create_uv_sphere_local(
+            "eye_white_tmp", (0.070, 0.030, 0.098), mats["eye_white"],
+            segments=24, rings=14,
+        )
+        pupil = create_uv_sphere_local(
+            "eye_pupil_tmp", (0.039, 0.018, 0.060), mats["pupil"],
+            segments=20, rings=12, offset=(0.0, 0.019, -0.004),
+        )
+        # highlight: bright dot upper-outer part of pupil
+        hl = create_uv_sphere_local(
+            "eye_hl_tmp", (0.014, 0.010, 0.020), mats["highlight"],
+            segments=12, rings=8, offset=(-0.014 * s, 0.034, 0.030),
+        )
+        eye = join_objects([white, pupil, hl], f"MioEye_{side}")
+        eye.location = (ex, sy - 0.004, eye_z)
+        eye.rotation_euler = (0.0, 0.0, s * 0.10)
+        set_active(eye)
+        bpy.ops.object.transform_apply(location=False, rotation=True, scale=True)
+        # Shape key: blink (collapse vertical toward eye center).
+        eye.shape_key_add(name="Basis")
+        blink = eye.shape_key_add(name="blink")
+        for i, v in enumerate(eye.data.vertices):
+            blink.data[i].co = (v.co.x * 1.05, v.co.y, v.co.z * 0.10)
+        blink.value = 0.0
+        add_armature_modifier(eye, arm, "head")
+        created.append(eye)
+
+    # ---- Eyebrows with expression shape keys ----
+    brow_z = eye_z + 0.128
+    for side, s in (("L", -1.0), ("R", 1.0)):
+        bx = cx + s * eye_dx
+        by = front_y(bx, brow_z, 0.055)
+        brow = create_uv_sphere_local(
+            f"MioBrow_{side}", (0.058, 0.016, 0.014), mats["ink"],
+            segments=18, rings=10,
+        )
+        brow.location = (bx, by + 0.012, brow_z)
+        brow.rotation_euler = (0.0, 0.0, s * 0.10)
+        set_active(brow)
+        bpy.ops.object.transform_apply(location=False, rotation=True, scale=True)
+        brow.shape_key_add(name="Basis")
+        up = brow.shape_key_add(name="up")
+        down = brow.shape_key_add(name="down")
+        angry = brow.shape_key_add(name="angry")
+        sad = brow.shape_key_add(name="sad")
+        inner_sign = 1.0 if side == "L" else -1.0  # inner end towards face center
+        for i, v in enumerate(brow.data.vertices):
+            co = v.co
+            # raise/lower whole brow
+            up.data[i].co = (co.x, co.y, co.z + 0.028)
+            down.data[i].co = (co.x, co.y, co.z - 0.022)
+            t = max(-1.0, min(1.0, (co.x * inner_sign) / 0.058))
+            # angry: inner down, outer up
+            angry.data[i].co = (co.x, co.y, co.z - 0.030 * t)
+            # sad: inner up, outer down
+            sad.data[i].co = (co.x, co.y, co.z + 0.026 * t)
+        for kb in (brow.data.shape_keys.key_blocks):
+            if kb.name != "Basis":
+                kb.value = 0.0
+        add_armature_modifier(brow, arm, "head")
+        created.append(brow)
+
+    # ---- Mouth with smile / frown / open shape keys ----
+    mouth_z = 1.270
+    mouth_y = front_y(cx, mouth_z, 0.055)
+    mouth = create_uv_sphere_local(
+        "PixelMouth", (0.064, 0.018, 0.014), mats["mouth"],
+        segments=24, rings=12,
+    )
+    mouth.location = (cx, mouth_y - 0.002, mouth_z)
+    set_active(mouth)
+    bpy.ops.object.transform_apply(location=False, rotation=True, scale=True)
+    mouth.shape_key_add(name="Basis")
+    smile = mouth.shape_key_add(name="smile")
+    frown = mouth.shape_key_add(name="frown")
+    open_k = mouth.shape_key_add(name="open")
+    half_w = 0.064
+    for i, v in enumerate(mouth.data.vertices):
+        co = v.co
+        xn = co.x / half_w
+        # smile: corners up, slight widening
+        smile.data[i].co = (
+            co.x * 1.08,
+            co.y,
+            co.z + 0.026 * (xn * xn) + 0.004,
+        )
+        # frown: corners down, slight narrowing
+        frown.data[i].co = (
+            co.x * 0.96,
+            co.y,
+            co.z - 0.024 * (xn * xn) - 0.006,
+        )
+        # open: tall oval
+        open_k.data[i].co = (
+            co.x * 0.86,
+            co.y,
+            co.z * 2.8 - 0.006,
+        )
+    for kb in mouth.data.shape_keys.key_blocks:
+        if kb.name != "Basis":
+            kb.value = 0.0
+    add_armature_modifier(mouth, arm, "head")
+    created.append(mouth)
+
+    # ---- Subtle cheek blush ----
+    for side, s in (("L", -1.0), ("R", 1.0)):
+        bx = cx + s * 0.205
+        bz = 1.345
+        by = front_y(bx, bz, 0.055)
+        blush = create_uv_sphere_local(
+            f"MioBlush_{side}", (0.048, 0.012, 0.024), mats["blush"],
+            segments=16, rings=10,
+        )
+        blush.location = (bx, by - 0.001, bz)
+        blush.rotation_euler = (0.0, 0.0, s * 0.35)
+        set_active(blush)
+        bpy.ops.object.transform_apply(location=False, rotation=True, scale=True)
+        add_armature_modifier(blush, arm, "head")
+        created.append(blush)
+
+    # ---- Hair cap + bangs ----
+    hair_parts = []
+    # Cap: sphere shell around the head; remove face opening + very bottom.
+    cap = create_uv_sphere_local(
+        "hair_cap_tmp",
+        (head["rx"] + 0.020, head["ry"] + 0.020, head["rz"] + 0.018),
+        mats["hair"], segments=32, rings=18,
+    )
+    cap.location = (cx, cy, head["cz"] + 0.005)
+    set_active(cap)
+    bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
+
+    def keep_hair(p):
+        # p is world/local coords (object origin at 0 after apply)
+        lx = p.x - cx
+        ly = p.y - cy
+        lz = p.z - head["cz"]
+        # Keep top + back + sides, open the face window.
+        if lz > 0.105:
+            return True
+        if ly < 0.015 and lz > -0.245:
+            return True
+        # side strips behind the ears
+        if abs(lx) > head["rx"] * 0.72 and lz > -0.18:
+            return True
+        return False
+
+    keep_faces_where(cap, keep_hair)
+    solidify(cap, 0.014)
+    hair_parts.append(cap)
+
+    # Bangs: several soft tapered blobs across the forehead.
+    bang_specs = [
+        (0.000, 0.078, 0.090, 0.00, 1.565),
+        (-0.135, 0.070, 0.105, 0.18, 1.560),
+        (0.135, 0.070, 0.105, -0.18, 1.560),
+        (-0.245, 0.050, 0.100, 0.35, 1.515),
+        (0.245, 0.050, 0.100, -0.35, 1.515),
+    ]
+    for i, (dx, sx, sz, rz, bz) in enumerate(bang_specs):
+        bx = cx + dx
+        by = front_y(bx, bz, 0.075)
+        bang = create_uv_sphere_local(
+            f"hair_bang_tmp_{i}", (sx, 0.042, sz), mats["hair"],
+            segments=18, rings=12,
+        )
+        bang.location = (bx, by + 0.004, bz)
+        bang.rotation_euler = (0.10, 0.0, rz)
+        set_active(bang)
+        bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
+        hair_parts.append(bang)
+
+    # Small top tuft (ahoge) for silhouette charm.
+    bpy.ops.mesh.primitive_cone_add(radius1=0.030, radius2=0.005, depth=0.13, location=(cx + 0.02, cy - 0.01, head["top"] + 0.065))
+    tuft = bpy.context.active_object
+    tuft.name = "hair_tuft_tmp"
+    tuft.rotation_euler = (0.45, 0.2, 0.0)
+    tuft.data.materials.append(mats["hair"])
+    set_active(tuft)
+    bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
+    hair_parts.append(tuft)
+
+    hair = join_objects(hair_parts, "MioHair")
+    add_armature_modifier(hair, arm, "head")
+    created.append(hair)
+
+    # ---- Hoodie collar ring + orange drawstrings ----
+    collar_z = 1.135
+    bpy.ops.mesh.primitive_torus_add(
+        major_radius=0.175, minor_radius=0.036,
+        major_segments=32, minor_segments=10,
+        location=(0.0, cy * 0.4, collar_z),
+    )
+    collar = bpy.context.active_object
+    collar.name = "MioHoodCollar"
+    collar.scale = (1.0, 0.88, 0.70)
+    collar.data.materials.append(mats["hoodie_dark"])
+    set_active(collar)
+    bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
+    add_armature_modifier(collar, arm, "chest")
+    created.append(collar)
+
+    # Drawstrings on chest front
+    strings = []
+    for side, s in (("L", -1.0), ("R", 1.0)):
+        sx = cx + s * 0.048
+        sz0 = 1.095
+        sz1 = 0.875
+        sy = front_y(sx, 0.985, 0.075) + 0.012
+        bpy.ops.mesh.primitive_cylinder_add(radius=0.0115, depth=sz0 - sz1, location=(sx, sy, (sz0 + sz1) * 0.5))
+        cord = bpy.context.active_object
+        cord.name = f"drawstring_tmp_{side}"
+        cord.data.materials.append(mats["orange"])
+        set_active(cord)
+        bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
+        strings.append(cord)
+        # small aglet at the bottom
+        tip = create_uv_sphere_local(f"drawtip_tmp_{side}", (0.016, 0.016, 0.024), mats["orange"], segments=12, rings=8)
+        tip.location = (sx, sy, sz1 - 0.005)
+        set_active(tip)
+        bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
+        strings.append(tip)
+    cords = join_objects(strings, "MioDrawstrings")
+    add_armature_modifier(cords, arm, "chest")
+    created.append(cords)
+
+    return {
+        "eye_L": bpy.data.objects.get("MioEye_L"),
+        "eye_R": bpy.data.objects.get("MioEye_R"),
+        "brow_L": bpy.data.objects.get("MioBrow_L"),
+        "brow_R": bpy.data.objects.get("MioBrow_R"),
+        "mouth": bpy.data.objects.get("PixelMouth"),
+        "hair": bpy.data.objects.get("MioHair"),
+        "created": created,
+    }
+
+
+# ----------------------------------------------------------------------------
+# 6. Animations (all looping, in-place; root motion handled by PackRoot)
+# ----------------------------------------------------------------------------
+
+def global_q(pb, axis, angle):
+    """Return local quaternion for rotating bone around an armature-space axis."""
+    q = Quaternion(axis, angle)
+    r = pb.bone.matrix_local.to_quaternion()
+    return r.inverted() @ q @ r
+
+
+def compose_local_q(pb, rotations):
+    """rotations: iterable of (axis_vector, angle) applied in order."""
+    r = pb.bone.matrix_local.to_quaternion()
+    qw = Quaternion((1, 0, 0, 0))
+    for axis, angle in rotations:
+        qw = Quaternion(axis, angle) @ qw
+    return r.inverted() @ qw @ r
+
+
+def reset_pose(arm):
+    for pb in arm.pose.bones:
+        pb.rotation_mode = "QUATERNION"
+        pb.rotation_quaternion = (1, 0, 0, 0)
+        pb.location = (0, 0, 0)
+        pb.scale = (1, 1, 1)
+    arm.location = (0, 0, 0)
+    arm.rotation_euler = (0, 0, 0)
+    arm.scale = (1, 1, 1)
+
+
+def create_loop_action(arm, name, num_frames, pose_fn, frame_step=2):
+    """Create a looping action of `num_frames` intervals at FPS.
+
+    Keys frames 1..num_frames+1 with identical first/last pose.
+    pose_fn(t) where t in [0,1) sets pose + arm.location for that phase.
+    """
+    if arm.animation_data is None:
+        arm.animation_data_create()
+    action = bpy.data.actions.new(name=name)
+    action.use_fake_user = True
+    arm.animation_data.action = action
+    reset_pose(arm)
+
+    frames = list(range(1, num_frames + 1, frame_step))
+    if frames[-1] != num_frames + 1:
+        frames.append(num_frames + 1)
+
+    for f in frames:
+        t = ((f - 1) % num_frames) / float(num_frames)
+        reset_pose(arm)
+        pose_fn(t)
+        # Key all animated bones (and armature location) at every sample.
+        for pb in arm.pose.bones:
+            pb.keyframe_insert(data_path="rotation_quaternion", frame=f)
+        arm.keyframe_insert(data_path="location", frame=f)
+
+    # Set nice interpolation on all curves.
+    try:
+        for fc in action.fcurves:
+            for kp in fc.keyframe_points:
+                kp.interpolation = "BEZIER"
+    except Exception:
+        pass
+    try:
+        action.use_frame_range = True
+        action.frame_start = 1
+        action.frame_end = num_frames + 1
+    except Exception:
+        pass
+    return action
+
+
+def build_actions(arm):
+    pbs = arm.pose.bones
+    actions = {}
+
+    def set_rot(bone, rotations):
+        pbs[bone].rotation_quaternion = compose_local_q(pbs[bone], rotations)
+
+    # ---- idle: gentle breathing + sway ----
+    def idle_pose(t):
+        w = 2.0 * math.pi * t
+        arm.location.z = 0.006 * math.sin(w)
+        set_rot("chest", [((0, 1, 0), 0.025 * math.sin(w)), ((1, 0, 0), 0.015 * math.sin(w))])
+        set_rot("head", [((0, 0, 1), 0.05 * math.sin(w)), ((0, 1, 0), 0.025 * math.sin(w + 0.6))])
+        set_rot("upper_arm_L", [((1, 0, 0), 0.04 * math.sin(w))])
+        set_rot("upper_arm_R", [((1, 0, 0), -0.04 * math.sin(w))])
+        set_rot("spine", [((1, 0, 0), 0.012 * math.sin(w))])
+
+    actions["idle"] = create_loop_action(arm, "idle", 60, idle_pose, frame_step=4)
+
+    # ---- walk: 1.0 s cycle, in-place, legs/arms opposite ----
+    def walk_pose(t):
+        w = 2.0 * math.pi * t
+        swing = 0.58
+        arm.location.z = 0.018 * abs(math.sin(w))
+        # legs
+        for side, phase in (("L", 0.0), ("R", math.pi)):
+            s = math.sin(w + phase)
+            set_rot(f"upper_leg_{side}", [((1, 0, 0), s * swing)])
+            # knee bends when leg is moving backward/up
+            knee = max(0.0, -math.sin(w + phase + 0.55)) * 0.75
+            set_rot(f"lower_leg_{side}", [((1, 0, 0), -knee)])
+            set_rot(f"foot_{side}", [((1, 0, 0), -s * 0.20)])
+        # arms opposite to legs
+        set_rot("upper_arm_L", [((1, 0, 0), -math.sin(w) * 0.42), ((0, 1, 0), 0.05)])
+        set_rot("upper_arm_R", [((1, 0, 0), math.sin(w) * 0.42), ((0, 1, 0), -0.05)])
+        set_rot("lower_arm_L", [((1, 0, 0), 0.28 + 0.15 * max(0.0, -math.sin(w)))])
+        set_rot("lower_arm_R", [((1, 0, 0), 0.28 + 0.15 * max(0.0, math.sin(w)))])
+        set_rot("spine", [((0, 0, 1), math.sin(w) * 0.06), ((1, 0, 0), 0.04)])
+        set_rot("chest", [((0, 0, 1), -math.sin(w) * 0.06)])
+        set_rot("head", [((1, 0, 0), -0.03), ((0, 1, 0), math.sin(w) * 0.035)])
+
+    actions["walk"] = create_loop_action(arm, "walk", 30, walk_pose, frame_step=2)
+
+    # ---- run: 0.8 s cycle ----
+    def run_pose(t):
+        w = 2.0 * math.pi * t
+        arm.location.z = 0.035 * abs(math.sin(w))
+        for side, phase in (("L", 0.0), ("R", math.pi)):
+            s = math.sin(w + phase)
+            set_rot(f"upper_leg_{side}", [((1, 0, 0), s * 0.85)])
+            knee = max(0.0, -math.sin(w + phase + 0.35)) * 1.15
+            set_rot(f"lower_leg_{side}", [((1, 0, 0), -knee)])
+            set_rot(f"foot_{side}", [((1, 0, 0), -s * 0.30)])
+        set_rot("upper_arm_L", [((1, 0, 0), -math.sin(w) * 0.75), ((0, 1, 0), 0.10)])
+        set_rot("upper_arm_R", [((1, 0, 0), math.sin(w) * 0.75), ((0, 1, 0), -0.10)])
+        set_rot("lower_arm_L", [((1, 0, 0), 1.05 + 0.2 * max(0.0, -math.sin(w)))])
+        set_rot("lower_arm_R", [((1, 0, 0), 1.05 + 0.2 * max(0.0, math.sin(w)))])
+        set_rot("spine", [((1, 0, 0), 0.16), ((0, 0, 1), math.sin(w) * 0.08)])
+        set_rot("chest", [((1, 0, 0), 0.08), ((0, 0, 1), -math.sin(w) * 0.08)])
+        set_rot("head", [((1, 0, 0), -0.10), ((0, 1, 0), math.sin(w) * 0.04)])
+
+    actions["run"] = create_loop_action(arm, "run", 24, run_pose, frame_step=2)
+
+    # ---- wave: right arm raised, hand waving; 1.5 s loop ----
+    def wave_pose(t):
+        w = 2.0 * math.pi * t
+        arm.location.z = 0.010 * math.sin(w * 2.0)
+        # Right arm: raise sideways/up around global Y, bend elbow, wave forearm.
+        set_rot("upper_arm_R", [
+            ((0, 1, 0), -1.95 + 0.08 * math.sin(w * 2.0)),
+            ((1, 0, 0), 0.18),
+        ])
+        set_rot("lower_arm_R", [
+            ((0, 1, 0), -1.15 + 0.35 * math.sin(w * 2.0)),
+            ((1, 0, 0), 0.15),
+        ])
+        set_rot("hand_R", [((0, 1, 0), 0.35 * math.sin(w * 2.0 + 0.4))])
+        set_rot("upper_arm_L", [((1, 0, 0), 0.08), ((0, 1, 0), 0.12)])
+        set_rot("lower_arm_L", [((1, 0, 0), 0.25)])
+        set_rot("head", [((0, 0, 1), -0.10 + 0.05 * math.sin(w)), ((0, 1, 0), 0.08)])
+        set_rot("spine", [((0, 0, 1), 0.05 * math.sin(w))])
+        set_rot("chest", [((0, 0, 1), 0.05 * math.sin(w))])
+
+    actions["wave"] = create_loop_action(arm, "wave", 45, wave_pose, frame_step=3)
+
+    # ---- point / present: right arm extended forward-right, subtle loop ----
+    def point_pose(t):
+        w = 2.0 * math.pi * t
+        arm.location.z = 0.006 * math.sin(w * 2.0)
+        set_rot("upper_arm_R", [
+            ((1, 0, 0), 1.15),
+            ((0, 1, 0), -0.55 + 0.06 * math.sin(w * 2.0)),
+        ])
+        set_rot("lower_arm_R", [((1, 0, 0), 0.10 + 0.06 * math.sin(w * 2.0))])
+        set_rot("hand_R", [((1, 0, 0), -0.10)])
+        set_rot("upper_arm_L", [((1, 0, 0), 0.10), ((0, 1, 0), 0.14)])
+        set_rot("lower_arm_L", [((1, 0, 0), 0.35)])
+        set_rot("head", [((0, 0, 1), -0.14), ((1, 0, 0), 0.05)])
+        set_rot("spine", [((0, 0, 1), -0.06)])
+        set_rot("chest", [((0, 0, 1), -0.06)])
+
+    actions["point"] = create_loop_action(arm, "point", 60, point_pose, frame_step=4)
+
+    # ---- cheer: both arms up, bouncy ----
+    def cheer_pose(t):
+        w = 2.0 * math.pi * t
+        arm.location.z = 0.045 * abs(math.sin(w * 2.0))
+        up = 0.12 * math.sin(w * 2.0)
+        set_rot("upper_arm_L", [((0, 1, 0), 2.25 + up), ((1, 0, 0), 0.10)])
+        set_rot("upper_arm_R", [((0, 1, 0), -2.25 - up), ((1, 0, 0), 0.10)])
+        set_rot("lower_arm_L", [((0, 1, 0), 0.30 + 0.15 * math.sin(w * 2.0))])
+        set_rot("lower_arm_R", [((0, 1, 0), -0.30 - 0.15 * math.sin(w * 2.0))])
+        set_rot("spine", [((1, 0, 0), -0.06)])
+        set_rot("head", [((1, 0, 0), -0.08), ((0, 0, 1), 0.06 * math.sin(w))])
+        # little leg bounce
+        for side in ("L", "R"):
+            set_rot(f"upper_leg_{side}", [((1, 0, 0), 0.10 * math.sin(w * 2.0))])
+            set_rot(f"lower_leg_{side}", [((1, 0, 0), -0.20 * abs(math.sin(w * 2.0)))])
+
+    actions["cheer"] = create_loop_action(arm, "cheer", 36, cheer_pose, frame_step=3)
+
+    # ---- dance: groovy loop for general use ----
+    def dance_pose(t):
+        w = 2.0 * math.pi * t
+        arm.location.z = 0.025 * abs(math.sin(w * 2.0))
+        set_rot("spine", [((0, 0, 1), 0.18 * math.sin(w)), ((0, 1, 0), 0.06 * math.sin(w * 2.0))])
+        set_rot("chest", [((0, 0, 1), -0.12 * math.sin(w))])
+        set_rot("head", [((0, 1, 0), 0.12 * math.sin(w + 0.5)), ((0, 0, 1), -0.10 * math.sin(w))])
+        # alternating arm pumps
+        a = 0.65 * math.sin(w)
+        set_rot("upper_arm_L", [((0, 1, 0), 0.35 + max(0.0, a)), ((1, 0, 0), 0.35 * a)])
+        set_rot("upper_arm_R", [((0, 1, 0), -0.35 + min(0.0, a)), ((1, 0, 0), 0.35 * a)])
+        set_rot("lower_arm_L", [((1, 0, 0), 0.70 + 0.35 * max(0.0, a)), ((0, 1, 0), 0.30)])
+        set_rot("lower_arm_R", [((1, 0, 0), 0.70 + 0.35 * max(0.0, -a)), ((0, 1, 0), -0.30)])
+        for side, sign in (("L", 1.0), ("R", -1.0)):
+            set_rot(f"upper_leg_{side}", [((1, 0, 0), 0.22 * sign * math.sin(w)), ((0, 1, 0), 0.08 * sign)])
+            set_rot(f"lower_leg_{side}", [((1, 0, 0), -0.22 * max(0.0, sign * math.sin(w)))])
+
+    actions["dance"] = create_loop_action(arm, "dance", 60, dance_pose, frame_step=3)
+
+    # Leave idle as active action at rest frame 1.
+    reset_pose(arm)
+    arm.animation_data.action = actions["idle"]
+    bpy.context.scene.frame_set(1)
+    bpy.context.scene.frame_start = 1
+    bpy.context.scene.frame_end = 61
+    return actions
+
+
+# ----------------------------------------------------------------------------
+# 7. Face expression helper (also called in preview / tests)
+# ----------------------------------------------------------------------------
+
+EXPRESSIONS = {
+    "neutral":   {"smile": 0.0, "frown": 0.0, "open": 0.0, "brow_up": 0.0, "brow_down": 0.0, "angry": 0.0, "sad": 0.0, "blink_L": 0.0, "blink_R": 0.0},
+    "smile":     {"smile": 1.0, "frown": 0.0, "open": 0.0, "brow_up": 0.25, "brow_down": 0.0, "angry": 0.0, "sad": 0.0, "blink_L": 0.0, "blink_R": 0.0},
+    "happy":     {"smile": 1.0, "frown": 0.0, "open": 0.65, "brow_up": 0.6, "brow_down": 0.0, "angry": 0.0, "sad": 0.0, "blink_L": 0.0, "blink_R": 0.0},
+    "wink":      {"smile": 1.0, "frown": 0.0, "open": 0.0, "brow_up": 0.3, "brow_down": 0.0, "angry": 0.0, "sad": 0.0, "blink_L": 0.0, "blink_R": 1.0},
+    "surprised": {"smile": 0.0, "frown": 0.0, "open": 1.0, "brow_up": 1.0, "brow_down": 0.0, "angry": 0.0, "sad": 0.0, "blink_L": 0.0, "blink_R": 0.0},
+    "angry":     {"smile": 0.0, "frown": 1.0, "open": 0.0, "brow_up": 0.0, "brow_down": 0.6, "angry": 1.0, "sad": 0.0, "blink_L": 0.0, "blink_R": 0.0},
+    "sad":       {"smile": 0.0, "frown": 1.0, "open": 0.0, "brow_up": 0.0, "brow_down": 0.0, "angry": 0.0, "sad": 1.0, "blink_L": 0.4, "blink_R": 0.4},
+    "blink":     {"smile": 0.0, "frown": 0.0, "open": 0.0, "brow_up": 0.0, "brow_down": 0.0, "angry": 0.0, "sad": 0.0, "blink_L": 1.0, "blink_R": 1.0},
+}
+
+
+def apply_expression(expression="smile", overrides=None):
+    data = dict(EXPRESSIONS.get(expression, EXPRESSIONS["neutral"]))
+    if overrides:
+        data.update(overrides)
+    mouth = bpy.data.objects.get("PixelMouth")
+    if mouth and mouth.data.shape_keys:
+        kb = mouth.data.shape_keys.key_blocks
+        for key in ("smile", "frown", "open"):
+            if key in kb:
+                kb[key].value = float(data.get(key, 0.0))
+    for side in ("L", "R"):
+        eye = bpy.data.objects.get(f"MioEye_{side}")
+        if eye and eye.data.shape_keys:
+            kb = eye.data.shape_keys.key_blocks
+            if "blink" in kb:
+                kb["blink"].value = float(data.get(f"blink_{side}", 0.0))
+        brow = bpy.data.objects.get(f"MioBrow_{side}")
+        if brow and brow.data.shape_keys:
+            kb = brow.data.shape_keys.key_blocks
+            for src, dst in (
+                ("brow_up", "up"), ("brow_down", "down"),
+                ("angry", "angry"), ("sad", "sad"),
+            ):
+                if dst in kb:
+                    kb[dst].value = float(data.get(src, 0.0))
+    bpy.context.view_layer.update()
+
+
+# ----------------------------------------------------------------------------
+# 8. Export GLB
+# ----------------------------------------------------------------------------
+
+def export_glb(arm, out_path):
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    reset_pose(arm)
+    # Ensure idle action is active so exporter picks up armature cleanly.
+    if arm.animation_data and "idle" in bpy.data.actions:
+        arm.animation_data.action = bpy.data.actions.get("idle")
+    bpy.context.scene.frame_set(1)
+
+    # Select all character objects (armature + meshes), exclude preview stuff.
+    bpy.ops.object.select_all(action="DESELECT")
+    arm.select_set(True)
+    for o in bpy.context.scene.objects:
+        if o.type == "MESH":
+            o.select_set(True)
+    bpy.context.view_layer.objects.active = arm
+
+    kwargs = dict(
+        filepath=out_path,
+        export_format="GLB",
+        use_selection=True,
+        export_apply=False,
+        export_yup=True,
+        export_texcoords=False,
+        export_normals=True,
+        export_materials="EXPORT",
+        export_skins=True,
+        export_morph=True,
+        export_morph_normal=True,
+        export_animations=True,
+        export_animation_mode="ACTIONS",
+        export_frame_range=False,
+        export_force_sampling=True,
+        export_nla_strips=False,
+        export_optimize_animation_size=False,
+    )
+    # Blender 4.2 may not know every kwarg; filter to supported ones.
+    try:
+        props = bpy.ops.export_scene.gltf.get_rna_type().properties
+        supported = {p.identifier for p in props}
+        kwargs = {k: v for k, v in kwargs.items() if k in supported}
+    except Exception:
+        pass
+    bpy.ops.export_scene.gltf(**kwargs)
+    print(f"Exported GLB: {out_path} ({os.path.getsize(out_path)} bytes)")
+
+
+# ----------------------------------------------------------------------------
+# 9. Optional preview render (Cycles CPU, small, no GL context needed)
+# ----------------------------------------------------------------------------
+
+def look_at(obj, target):
+    direction = Vector(target) - obj.location
+    obj.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
+
+
+def render_preview(preview_dir, arm):
+    if not preview_dir:
+        return
+    os.makedirs(preview_dir, exist_ok=True)
+    scene = bpy.context.scene
+    scene.render.engine = "CYCLES"
+    scene.cycles.device = "CPU"
+    scene.cycles.samples = 16
+    scene.cycles.use_denoising = False
+    scene.render.resolution_x = 512
+    scene.render.resolution_y = 640
+    scene.render.resolution_percentage = 100
+    scene.render.image_settings.file_format = "PNG"
+    scene.render.film_transparent = False
+
+    # World
+    world = bpy.data.worlds.new("PreviewWorld")
+    scene.world = world
+    world.use_nodes = True
+    bg = world.node_tree.nodes.get("Background")
+    if bg:
+        bg.inputs["Color"].default_value = (0.16, 0.18, 0.28, 1.0)
+        bg.inputs["Strength"].default_value = 1.0
+
+    # Ground + lights
+    bpy.ops.mesh.primitive_plane_add(size=12, location=(0, 0, 0))
+    ground = bpy.context.active_object
+    ground.name = "PreviewGround"
+    gmat = make_material("PreviewGroundMat", (0.20, 0.22, 0.32, 1.0), 0.9)
+    ground.data.materials.append(gmat)
+
+    def area(name, loc, energy, color, size, target=(0, 0, 1.0)):
+        bpy.ops.object.light_add(type="AREA", location=loc)
+        l = bpy.context.active_object
+        l.name = name
+        l.data.energy = energy
+        l.data.color = color
+        l.data.shape = "DISK"
+        l.data.size = size
+        look_at(l, target)
+        return l
+
+    area("PreviewKey", (2.2, 3.0, 3.0), 260, (1.0, 0.86, 0.70), 2.5)
+    area("PreviewFill", (-2.6, 2.2, 1.6), 120, (0.65, 0.85, 1.0), 3.0)
+    area("PreviewRim", (-0.6, -2.6, 2.6), 220, (1.0, 0.55, 0.25), 2.0)
+
+    bpy.ops.object.camera_add(location=(1.25, 3.25, 1.25))
+    cam = bpy.context.active_object
+    cam.name = "PreviewCam"
+    cam.data.lens = 55
+    look_at(cam, (0.0, 0.0, 0.92))
+    scene.camera = cam
+
+    def render_to(name, expr="smile", pose_action=None, frame=1):
+        apply_expression(expr)
+        if pose_action and arm.animation_data:
+            arm.animation_data.action = bpy.data.actions.get(pose_action)
+            scene.frame_set(frame)
+        scene.render.filepath = os.path.join(preview_dir, name)
+        bpy.ops.render.render(write_still=True)
+        print("Preview rendered:", scene.render.filepath)
+
+    render_to("preview.png", "smile", "idle", 1)
+
+    # Face close-up
+    cam.location = (0.45, 1.55, 1.46)
+    cam.data.lens = 70
+    look_at(cam, (0.0, 0.0, 1.42))
+    render_to("preview_face.png", "wink", "idle", 1)
+
+    # Walk pose 3/4
+    cam.location = (1.5, 3.0, 1.15)
+    cam.data.lens = 55
+    look_at(cam, (0.0, 0.0, 0.92))
+    render_to("preview_walk.png", "happy", "walk", 8)
+
+    # Wave pose
+    render_to("preview_wave.png", "smile", "wave", 12)
+
+    # Restore
+    apply_expression("smile")
+    arm.animation_data.action = bpy.data.actions.get("idle")
+    scene.frame_set(1)
+
+
+# ----------------------------------------------------------------------------
+# Main
+# ----------------------------------------------------------------------------
+
+def main():
+    args = parse_args()
+    reset_scene()
+    body = import_and_normalize(args.source, args.decimate_ratio)
+    head = analyze_landmarks(body)
+    assign_body_materials(body)
+    arm = build_armature(head)
+    assign_body_weights(body, arm)
+    face = create_face_and_accessories(body, arm, head)
+    actions = build_actions(arm)
+    apply_expression("smile")
+    export_glb(arm, args.out_glb)
+
+    # Export a small metadata bundle next to the GLB for manifest generation.
+    meta = {
+        "height_m": TARGET_HEIGHT,
+        "fps": FPS,
+        "bones": BONE_NAMES,
+        "actions": {k: {"frames": int(v.frame_range[1] - v.frame_range[0]), "fps": FPS} for k, v in actions.items()},
+        "expressions": sorted(EXPRESSIONS.keys()),
+        "objects": {
+            "body": body.name,
+            "mouth": face["mouth"].name if face["mouth"] else None,
+            "eye_L": face["eye_L"].name if face["eye_L"] else None,
+            "eye_R": face["eye_R"].name if face["eye_R"] else None,
+            "brow_L": face["brow_L"].name if face["brow_L"] else None,
+            "brow_R": face["brow_R"].name if face["brow_R"] else None,
+        },
+        "verts": len(body.data.vertices),
+        "tris": sum(max(1, len(p.vertices) - 2) for p in body.data.polygons),
+    }
+    meta_path = os.path.splitext(args.out_glb)[0] + "_meta.json"
+    with open(meta_path, "w", encoding="utf-8") as fh:
+        json.dump(meta, fh, indent=2)
+    print("Metadata written:", meta_path)
+
+    if not args.no_preview:
+        render_preview(args.preview_dir, arm)
+
+
+if __name__ == "__main__":
+    main()

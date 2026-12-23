@@ -56,6 +56,104 @@ def setup_face_expressions(head_obj, mouth_obj, eyes=None):
     return shape_keys
 
 
+EXPRESSIONS = {
+    "neutral": {
+        "smile": 0.0, "frown": 0.0, "open": 0.0,
+        "brow_up": 0.0, "brow_down": 0.0, "angry": 0.0, "sad": 0.0,
+        "blink_L": 0.0, "blink_R": 0.0,
+    },
+    "smile": {
+        "smile": 1.0, "frown": 0.0, "open": 0.0,
+        "brow_up": 0.25, "brow_down": 0.0, "angry": 0.0, "sad": 0.0,
+        "blink_L": 0.0, "blink_R": 0.0,
+    },
+    "happy": {
+        "smile": 1.0, "frown": 0.0, "open": 0.65,
+        "brow_up": 0.6, "brow_down": 0.0, "angry": 0.0, "sad": 0.0,
+        "blink_L": 0.0, "blink_R": 0.0,
+    },
+    "wink": {
+        "smile": 1.0, "frown": 0.0, "open": 0.0,
+        "brow_up": 0.3, "brow_down": 0.0, "angry": 0.0, "sad": 0.0,
+        "blink_L": 0.0, "blink_R": 1.0,
+    },
+    "surprised": {
+        "smile": 0.0, "frown": 0.0, "open": 1.0,
+        "brow_up": 1.0, "brow_down": 0.0, "angry": 0.0, "sad": 0.0,
+        "blink_L": 0.0, "blink_R": 0.0,
+    },
+    "angry": {
+        "smile": 0.0, "frown": 1.0, "open": 0.0,
+        "brow_up": 0.0, "brow_down": 0.6, "angry": 1.0, "sad": 0.0,
+        "blink_L": 0.0, "blink_R": 0.0,
+    },
+    "sad": {
+        "smile": 0.0, "frown": 1.0, "open": 0.0,
+        "brow_up": 0.0, "brow_down": 0.0, "angry": 0.0, "sad": 1.0,
+        "blink_L": 0.4, "blink_R": 0.4,
+    },
+    "blink": {
+        "smile": 0.0, "frown": 0.0, "open": 0.0,
+        "brow_up": 0.0, "brow_down": 0.0, "angry": 0.0, "sad": 0.0,
+        "blink_L": 1.0, "blink_R": 1.0,
+    },
+}
+
+
+def _find_object(name):
+    """Find an imported pack object by exact name or name.001 suffix."""
+    obj = bpy.data.objects.get(name)
+    if obj is not None:
+        return obj
+    for o in bpy.data.objects:
+        if o.name == name or o.name.startswith(name + "."):
+            return o
+    return None
+
+
+def apply_pack_expression(expression="smile", overrides=None):
+    """Apply a named toon expression to the imported Mio pack face objects.
+
+    Uses shape keys on PixelMouth (`smile`, `frown`, `open`), the eyes
+    (`blink`) and eyebrows (`up`, `down`, `angry`, `sad`). Works after
+    glTF import because morph targets become shape keys.
+    """
+    data = dict(EXPRESSIONS.get(expression, EXPRESSIONS["neutral"]))
+    if overrides:
+        data.update(overrides)
+
+    mouth = _find_object("PixelMouth")
+    if mouth is not None and mouth.data.shape_keys:
+        kb = mouth.data.shape_keys.key_blocks
+        for key in ("smile", "frown", "open"):
+            if key in kb:
+                kb[key].value = float(data.get(key, 0.0))
+
+    for side in ("L", "R"):
+        eye = _find_object(f"MioEye_{side}")
+        if eye is not None and eye.data.shape_keys:
+            kb = eye.data.shape_keys.key_blocks
+            if "blink" in kb:
+                kb["blink"].value = float(data.get(f"blink_{side}", 0.0))
+        brow = _find_object(f"MioBrow_{side}")
+        if brow is not None and brow.data.shape_keys:
+            kb = brow.data.shape_keys.key_blocks
+            for src, dst in (
+                ("brow_up", "up"),
+                ("brow_down", "down"),
+                ("angry", "angry"),
+                ("sad", "sad"),
+            ):
+                if dst in kb:
+                    kb[dst].value = float(data.get(src, 0.0))
+
+    try:
+        bpy.context.view_layer.update()
+    except Exception:
+        pass
+    print(f"Pack expression applied: {expression}")
+
+
 def set_expression(head_obj, mouth_obj, expression, value=1.0, eyes=None, frame=None):
     """Apply an expression to the mouth shape key and optionally wink an eye.
 
