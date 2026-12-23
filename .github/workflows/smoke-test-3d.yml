@@ -1,0 +1,58 @@
+name: Smoke Test 3D (Píxel)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  smoke-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Install Blender 4.2 LTS
+        run: |
+          wget -q https://download.blender.org/release/Blender4.2/blender-4.2.0-linux-x64.tar.xz
+          tar -xf blender-4.2.0-linux-x64.tar.xz
+          echo "$PWD/blender-4.2.0-linux-x64" >> $GITHUB_PATH
+
+      - name: Clone repos
+        run: |
+          mkdir -p /tmp/assets
+          git clone --depth 1 https://github.com/hrabanazviking/Hamr.git /tmp/assets/hamr
+          git clone --depth 1 https://github.com/starryark/3d-assisted-illustration.git /tmp/assets/starryark
+          git clone --depth 1 https://github.com/Kitolochi/cinematic-pipeline.git /tmp/assets/cinematic_pipeline
+          git clone --depth 1 https://github.com/DadStay/TheFlatStory.git /tmp/assets/theflatstory
+
+      - name: Verify repos
+        run: |
+          test -f /tmp/assets/hamr/src/hamr/materials/mtoon.py || exit 1
+          test -f /tmp/assets/starryark/ia/lighting.py || exit 1
+          test -f /tmp/assets/cinematic_pipeline/src/cinematic_pipeline/core/camera.py || exit 1
+          test -f /tmp/assets/theflatstory/skills/theflatstory-3d-shorts/scripts/captions_and_callouts.py || exit 1
+          echo "All repos verified"
+
+      - name: Smoke test render (15 frames, 16 samples)
+        env:
+          HAMR_PATH: /tmp/assets/hamr/src
+          STARRYARK_PATH: /tmp/assets/starryark
+          CINEMATIC_PATH: /tmp/assets/cinematic_pipeline/src
+          THEFLATSTORY_PATH: /tmp/assets/theflatstory/skills/theflatstory-3d-shorts/scripts
+        run: |
+          mkdir -p /tmp/smoke_output
+          # Temporarily set samples to 16 for smoke test
+          sed -i 's/RENDER_SAMPLES = 32/RENDER_SAMPLES = 16/' promociones_de_videos/config.py
+          blender --background --python promociones_de_videos/render_promo.py -- \
+            --start-frame 1 --end-frame 15 \
+            --output-dir /tmp/smoke_output \
+            --hamr-path /tmp/assets/hamr/src \
+            --starryark-path /tmp/assets/starryark \
+            --cinematic-path /tmp/assets/cinematic_pipeline/src \
+            --theflatstory-path /tmp/assets/theflatstory/skills/theflatstory-3d-shorts/scripts
+
+      - name: Upload smoke test frames
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-test-frames
+          path: /tmp/smoke_output/*.png
+          retention-days: 7

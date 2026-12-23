@@ -1,0 +1,55 @@
+name: Audio Promo (ZONOS3-Mini voice)
+
+on:
+  workflow_dispatch:
+    inputs:
+      voice:
+        description: "Voz incluida: Ximena (mujer) o Rodrigo (hombre)"
+        required: false
+        default: "Ximena"
+        type: choice
+        options:
+          - Ximena
+          - Rodrigo
+
+jobs:
+  voice:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache Hugging Face model
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-zonos3-mini-transformers-v1
+
+      - name: Install dependencies (CPU)
+        run: |
+          python -m pip install --upgrade pip
+          pip install --index-url https://download.pytorch.org/whl/cpu torch torchaudio
+          pip install pillow
+          pip install --upgrade "transformers @ git+https://github.com/huggingface/transformers.git" huggingface_hub safetensors soundfile numpy zyphra-textnorm
+
+      - name: Generate voice
+        env:
+          VOICE_INPUT: ${{ inputs.voice }}
+        run: |
+          mkdir -p /tmp/audio
+          python promociones_de_videos/modules/audio/voice_tts.py \
+            --voice "$VOICE_INPUT" \
+            --output /tmp/audio/voice.wav
+          test -s /tmp/audio/voice.wav
+
+      - name: Upload voice
+        uses: actions/upload-artifact@v4
+        with:
+          name: voice-wav
+          path: /tmp/audio/voice.wav
+          retention-days: 7

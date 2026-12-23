@@ -1,0 +1,157 @@
+name: Render Promo 3D (Píxel)
+
+on:
+  workflow_dispatch:
+    inputs:
+      start_frame:
+        description: "Frame inicial"
+        required: false
+        default: "1"
+      end_frame:
+        description: "Frame final"
+        required: false
+        default: "900"
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        chunk: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+      fail-fast: false
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Install Blender 4.2 LTS
+        run: |
+          wget -q https://download.blender.org/release/Blender4.2/blender-4.2.0-linux-x64.tar.xz
+          tar -xf blender-4.2.0-linux-x64.tar.xz
+          echo "$PWD/blender-4.2.0-linux-x64" >> $GITHUB_PATH
+
+      - name: Clone repos (assets + code)
+        run: |
+          mkdir -p /tmp/assets
+          # Hamr (MToon shader - pure Python)
+          git clone --depth 1 https://github.com/hrabanazviking/Hamr.git /tmp/assets/hamr
+          # starryark (materials, lighting, verify)
+          git clone --depth 1 https://github.com/starryark/3d-assisted-illustration.git /tmp/assets/starryark
+          # cinematic-pipeline (scene, camera, light, render)
+          git clone --depth 1 https://github.com/Kitolochi/cinematic-pipeline.git /tmp/assets/cinematic_pipeline
+          # TheFlatStory (Pop-Captions)
+          git clone --depth 1 https://github.com/DadStay/TheFlatStory.git /tmp/assets/theflatstory
+          # Verify all repos cloned
+          for dir in hamr starryark cinematic_pipeline theflatstory; do
+            if [ ! -d "/tmp/assets/$dir" ]; then
+              echo "ERROR: /tmp/assets/$dir not found"
+              exit 1
+            fi
+          done
+          echo "All repos cloned successfully"
+
+      - name: Verify repo structure
+        run: |
+          # Verify Hamr MToon module exists
+          test -f /tmp/assets/hamr/src/hamr/materials/mtoon.py || { echo "Hamr mtoon.py not found"; exit 1; }
+          # Verify starryark modules exist
+          test -f /tmp/assets/starryark/ia/lighting.py || { echo "starryark lighting.py not found"; exit 1; }
+          test -f /tmp/assets/starryark/ia/materials.py || { echo "starryark materials.py not found"; exit 1; }
+          test -f /tmp/assets/starryark/ia/verify.py || { echo "starryark verify.py not found"; exit 1; }
+          # Verify cinematic-pipeline modules exist
+          test -f /tmp/assets/cinematic_pipeline/src/cinematic_pipeline/core/camera.py || { echo "cinematic camera.py not found"; exit 1; }
+          test -f /tmp/assets/cinematic_pipeline/src/cinematic_pipeline/core/render.py || { echo "cinematic render.py not found"; exit 1; }
+          # Verify TheFlatStory captions exist
+          test -f /tmp/assets/theflatstory/skills/theflatstory-3d-shorts/scripts/captions_and_callouts.py || { echo "captions_and_callouts.py not found"; exit 1; }
+          echo "All repo structures verified"
+
+      - name: Calculate frame range
+        id: frames
+        run: |
+          TOTAL=900
+          CHUNKS=20
+          CHUNK_SIZE=$((TOTAL / CHUNKS))
+          START=$(( ${{ matrix.chunk }} * CHUNK_SIZE + 1 ))
+          END=$(( (${{ matrix.chunk }} + 1) * CHUNK_SIZE ))
+          if [ ${{ matrix.chunk }} -eq 19 ]; then
+            END=$TOTAL
+          fi
+          echo "start=$START" >> $GITHUB_OUTPUT
+          echo "end=$END" >> $GITHUB_OUTPUT
+          echo "Chunk ${{ matrix.chunk }}: frames $START to $END"
+
+      - name: Render frames
+        env:
+          HAMR_PATH: /tmp/assets/hamr/src
+          STARRYARK_PATH: /tmp/assets/starryark
+          CINEMATIC_PATH: /tmp/assets/cinematic_pipeline/src
+          THEFLATSTORY_PATH: /tmp/assets/theflatstory/skills/theflatstory-3d-shorts/scripts
+        run: |
+          mkdir -p /tmp/render_output/chunk_${{ matrix.chunk }}
+          blender --background --python promociones_de_videos/render_promo.py -- \
+            --start-frame ${{ steps.frames.outputs.start }} \
+            --end-frame ${{ steps.frames.outputs.end }} \
+            --output-dir /tmp/render_output/chunk_${{ matrix.chunk }} \
+            --hamr-path /tmp/assets/hamr/src \
+            --starryark-path /tmp/assets/starryark \
+            --cinematic-path /tmp/assets/cinematic_pipeline/src \
+            --theflatstory-path /tmp/assets/theflatstory/skills/theflatstory-3d-shorts/scripts
+
+      - name: Upload frames
+        uses: actions/upload-artifact@v4
+        with:
+          name: frames-chunk-${{ matrix.chunk }}
+          path: /tmp/render_output/chunk_${{ matrix.chunk }}/*.png
+          retention-days: 7
+
+  assemble:
+    needs: render
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache Hugging Face model
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-zonos3-mini-transformers-v1
+
+      - name: Install audio dependencies (CPU)
+        run: |
+          python -m pip install --upgrade pip
+          pip install --index-url https://download.pytorch.org/whl/cpu torch torchaudio
+          pip install pillow
+          pip install --upgrade "transformers @ git+https://github.com/huggingface/transformers.git" huggingface_hub safetensors soundfile numpy zyphra-textnorm
+
+      - name: Download all frame chunks
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/frames
+          pattern: frames-chunk-*
+          merge-multiple: true
+
+      - name: Generate voice and assemble MP4
+        env:
+          THEFLATSTORY_PATH: ""
+        run: |
+          echo "Frames: $(ls /tmp/frames/*.png | wc -l)"
+          mkdir -p /tmp/audio /tmp/final
+          python promociones_de_videos/modules/audio/voice_tts.py \
+            --voice Ximena \
+            --output /tmp/audio/voice.wav
+          python promociones_de_videos/assemble_video.py \
+            --frames /tmp/frames \
+            --voice /tmp/audio/voice.wav \
+            --output /tmp/final/promo_pixel.mp4
+
+      - name: Upload final video
+        uses: actions/upload-artifact@v4
+        with:
+          name: promo-mp4
+          path: /tmp/final/promo_pixel.mp4
+          retention-days: 7
