@@ -14,6 +14,23 @@ import bpy
 import config
 
 
+def _set_eevee_engine(scene):
+    """Set EEVEE render engine and samples (Blender 4.2+ uses EEVEE Next)."""
+    try:
+        scene.render.engine = "BLENDER_EEVEE_NEXT"
+    except TypeError:
+        scene.render.engine = "BLENDER_EEVEE"
+    try:
+        scene.eevee.taa_render_samples = config.RENDER_SAMPLES
+    except Exception:
+        pass
+    try:
+        # Keep shadows on (needed for toon look), raytracing off (faster).
+        scene.eevee.use_raytracing = False
+    except Exception:
+        pass
+
+
 def configure_render(output_dir=None, frame_start=None, frame_end=None):
     """Configure Blender render using cinematic-pipeline's RenderConfig.
     
@@ -46,10 +63,11 @@ def configure_render(output_dir=None, frame_start=None, frame_end=None):
         )
         
         # Apply to Blender scene
+        # EEVEE Next (Blender 4.2) is used instead of Cycles: the toon/flat
+        # look does not need path tracing, and Cycles CPU at 1080x1920 took
+        # ~5.5 min/frame (infeasible for 900 frames).
         scene = bpy.context.scene
-        scene.render.engine = "CYCLES"
-        scene.cycles.samples = config.RENDER_SAMPLES
-        scene.cycles.use_denoising = True
+        _set_eevee_engine(scene)
         scene.render.resolution_x = config.VIDEO_WIDTH
         scene.render.resolution_y = config.VIDEO_HEIGHT
         scene.render.resolution_percentage = 100
@@ -59,16 +77,12 @@ def configure_render(output_dir=None, frame_start=None, frame_end=None):
         scene.frame_end = frame_end
         scene.render.threads = config.RENDER_THREADS
         
-        # Tile size
-        scene.cycles.tile_size = config.RENDER_TILE_SIZE
-        
         return render_config
         
     except ImportError:
         # Fallback: configure manually
         scene = bpy.context.scene
-        scene.render.engine = "CYCLES"
-        scene.cycles.samples = config.RENDER_SAMPLES
+        _set_eevee_engine(scene)
         scene.render.resolution_x = config.VIDEO_WIDTH
         scene.render.resolution_y = config.VIDEO_HEIGHT
         scene.render.resolution_percentage = 100
